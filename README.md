@@ -13,7 +13,7 @@ After publishing to GitHub with a public repo:
 
 ```powershell
 magpie plugin rm @magpie-community/opencode-workbuddy-auth
-magpie plugin add github:nircikt/magpie-workbuddy#b71ea6c
+magpie plugin add github:nircikt/magpie-workbuddy#6cbbc5afc726bd6d3c5f19f8561056811c1ec528
 magpie provider on workbuddy
 magpie provider on workbuddy-ai
 ```
