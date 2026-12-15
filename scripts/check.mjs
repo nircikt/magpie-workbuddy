@@ -19,6 +19,8 @@ ok("no MCP tool text", !/claude\.use/i.test(source) && !/mcp\s+tool\s+declaratio
 ok("no absolute local paths", !/[A-Za-z]:\\\\|C:\\\\Users|D:\\\\DSH/.test(source))
 ok("no token literals", !/(sk-[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{20,})/.test(source))
 ok("readme documents switch", readme.includes("magpie plugin add github:nircikt/magpie-workbuddy"))
+ok("readme documents hide_dsh", readme.includes("hide_dsh") && readme.includes("default on"))
+ok("error codes document prompt hygiene", readFileSync(resolve(root, "ERROR-CODES.md"), "utf8").includes("hide_dsh"))
 ok("encoding clean", !source.includes("\uFFFD"))
 
 if (problems.length) {

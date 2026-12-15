@@ -6,12 +6,14 @@ Install (authoritative spec):
 
 ```powershell
 magpie plugin rm @magpie-community/opencode-workbuddy-auth
-magpie plugin add github:nircikt/magpie-workbuddy#65275e6a60b1a8fd8ae8b6131b7443277d11e3a6
+magpie plugin add github:nircikt/magpie-workbuddy#c86ce55513f82bacec6defb000b6ccf511a1d65d
 magpie provider on workbuddy
 magpie provider on workbuddy-ai
 ```
 Back up plugin-auth.json, providers.json, plugins.json, limit-notices.json before switching. Verify with: magpie plugin list, magpie providers, magpie provider test workbuddy, magpie provider test workbuddy-ai, magpie models. Expected models: CN 22, AI 32.
 
 Development: node scripts/check.mjs && node --test tests/*.test.mjs
+
+Provider options: `free_only` (Free models only), `hide_dsh` (Hide DeepSeek Harness's name, default on), and on the China build `cn_flash_estimate` (count deepseek-v4.1-flash's daily tokens from this machine's ledger). Keep `hide_dsh` on unless you know what you are doing: it strips the harness identity from the system prompt and tool descriptions before they are sent to WorkBuddy. Paths, commands, `DSH_HOME`, `~/.dsh`, tool results and users' own words stay as they are.
 
 

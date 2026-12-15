@@ -30,4 +30,14 @@ test("red-team contract forbids error swallowing into plain 200", () => {
   assert.match(doc, /never swallowed into HTTP 200/)
   assert.match(doc, /Retry-After/)
   assert.match(doc, /options\.redteam/)
+  assert.match(doc, /hide_dsh/)
+  assert.match(doc, /11128/)
+  assert.match(doc, /11140/)
 })
+
+test("README documents the default-on hide_dsh switch", () => {
+  const readme = readFileSync(resolve(root, "README.md"), "utf8")
+  assert.match(readme, /hide_dsh/)
+  assert.match(readme, /default on/)
+})
+
