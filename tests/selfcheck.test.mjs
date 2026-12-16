@@ -1,9 +1,10 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
+import { resolve, dirname } from "node:path"
+import { fileURLToPath } from "node:url"
 
-const root = resolve(process.cwd())
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"))
 
 test("provider ids stay compatible with installed magpie accounts", () => {
@@ -40,4 +41,3 @@ test("README documents the default-on hide_dsh switch", () => {
   assert.match(readme, /hide_dsh/)
   assert.match(readme, /default on/)
 })
-

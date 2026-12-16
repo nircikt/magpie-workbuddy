@@ -10,7 +10,7 @@
 // those of its current desktop app (see SITES' app, cli and appName).
 
 import { createHash, randomBytes } from "node:crypto"
-import { closeSync, createReadStream, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync, fsyncSync } from "node:fs"
 import { arch, cpus, homedir, hostname, release, totalmem, userInfo } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { createGunzip, gzipSync } from "node:zlib"
@@ -32,6 +32,10 @@ const KEEP_RENEWED_MS = 60 * 1000 // how long a refresh's result answers for the
 // spent it at once, and the one WorkBuddy answered saves what it got a
 // moment after (plugins#1909)
 const SETTLE_MS = [250, 500, 750]
+const AUTH_TX_DIR = join(homedir(), ".config", "magpie", "workbuddy-auth")
+const AUTH_LOCK_MS = 30 * 1000
+const AUTH_SIDECAR_MS = 10 * 60 * 1000
+const LOGIN_PENDING_MS = SIGN_IN.total + 60 * 1000
 
 // [id, name, context, efforts, output]
 //
@@ -180,6 +184,134 @@ function textOnly(site, model) {
 const NPM = "@ai-sdk/openai-compatible"
 const hex = () => randomBytes(16).toString("hex")
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// Authentication transactions keep secrets out of filenames and logs: every
+// durable key is a sha256 digest bound to the site and a full token value.
+function authDigest(...parts) {
+  return createHash("sha256").update(parts.map((part) => String(part ?? "")).join("\n")).digest("hex").slice(0, 32)
+}
+
+function authDir(dir = AUTH_TX_DIR) {
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch {}
+  return dir
+}
+
+function authRead(file) {
+  try { return JSON.parse(readFileSync(file, "utf8")) } catch { return undefined }
+}
+
+function authWrite(file, value) {
+  const dir = authDir(dirname(file))
+  const temporary = join(dir, `.${process.pid}.${randomBytes(6).toString("hex")}.tmp`)
+  const fd = openSync(temporary, "wx", 0o600)
+  try {
+    writeSync(fd, JSON.stringify(value))
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  try { renameSync(temporary, file) } catch (e) { try { unlinkSync(temporary) } catch {}; throw e }
+}
+
+function authRemove(file) {
+  try { unlinkSync(file) } catch (e) { if (e?.code !== "ENOENT") return false }
+  return true
+}
+
+function authAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined
+  try { process.kill(pid, 0); return true } catch (e) { return e?.code === "EPERM" }
+}
+
+// The lock file is created exclusively and carries its owner's pid. A live
+// owner is never displaced; stale locks are removed only after a bounded wait,
+// and only the creator deletes the name it still owns.
+async function withAuthLock(name, run, timeout = AUTH_LOCK_MS) {
+  const dir = authDir()
+  const file = join(dir, `${name}.lock`)
+  const owner = randomBytes(8).toString("hex")
+  const until = Date.now() + timeout
+  for (;;) {
+    let fd
+    try {
+      fd = openSync(file, "wx", 0o600)
+      writeSync(fd, JSON.stringify({ pid: process.pid, owner, at: Date.now() }))
+      fsyncSync(fd)
+      break
+    } catch (e) {
+      try { if (fd !== undefined) closeSync(fd) } catch {}
+      if (e?.code !== "EEXIST") throw e
+      let stale = false
+      try {
+        const held = authRead(file)
+        const alive = authAlive(held?.pid)
+        const age = Date.now() - (Number(held?.at) || statSync(file).mtimeMs)
+        stale = alive === false || (alive === undefined && age > AUTH_LOCK_MS * 2)
+      } catch (err) {
+        if (err?.code === "ENOENT") stale = true
+      }
+      if (stale) {
+        try { unlinkSync(file) } catch {}
+      } else if (Date.now() >= until) {
+        throw Object.assign(new Error("timed out waiting for the authentication lock"), { authLock: true })
+      } else {
+        await sleep(50)
+      }
+    }
+  }
+  closeSync(fd)
+  try {
+    return await run()
+  } finally {
+    if (authRead(file)?.owner === owner) authRemove(file)
+  }
+}
+
+// Sidecars are a durable result handoff for a refresh a process started but
+// could not immediately save. Journal entries retain the parent → child link
+// until the host store confirms the replacement.
+function authSidecar(key) { return join(authDir(), `renew-${key}.json`) }
+function authJournal(key) { return join(authDir(), `journal-${key}.json`) }
+
+function authReadSidecar(key, spent, now = Date.now()) {
+  const got = authRead(authSidecar(key))
+  if (!got || got.spent !== spent || !got.next?.access) return undefined
+  if (!(now - Number(got.at) < AUTH_SIDECAR_MS)) return undefined
+  return got
+}
+
+function authWriteSidecar(key, spent, next) {
+  authWrite(authSidecar(key), { spent, next, at: Date.now() })
+}
+
+function authWriteJournal(key, site, spent, next) {
+  authWrite(authJournal(key), { site: site.id, spent, next, createdAt: Date.now() })
+}
+
+// Restore a rotation whose network spend succeeded but whose save failed. The
+// journal is kept when the host store still holds the spent token; otherwise
+// it is either already applied or superseded and can be discarded.
+async function authRecoverJournal(site, client) {
+  if (typeof client?.auth?.get !== "function" || typeof client?.auth?.set !== "function") return
+  let names = []
+  try { names = readdirSync(authDir()) } catch { return }
+  for (const name of names) {
+    if (!/^journal-[0-9a-f]+\.json$/.test(name)) continue
+    const file = join(AUTH_TX_DIR, name)
+    const entry = authRead(file)
+    if (!entry?.next?.access || entry.site !== site.id || !entry.spent) continue
+    try {
+      const stored = await client.auth.get({ path: { id: site.id } })
+      if (stored?.refresh === entry.spent || stored?.access === entry.next.access) {
+        let mergedNext = { ...stored, ...entry.next }
+        for (const k of TOKEN_FIELDS) if (!(k in entry.next)) delete mergedNext[k]
+        if (entry.next.refresh === entry.spent) mergedNext.refresh = entry.next.refresh
+        await client.auth.set({ path: { id: site.id }, body: mergedNext })
+      }
+      authRemove(file)
+    } catch {}
+  }
+}
 const api = (site) => site.endpoint + "/v2"
 
 // MESSAGES is the API SDK package for Anthropic's Messages shape, which
@@ -417,6 +549,62 @@ function refreshable(a) {
   return !!a.refresh && !(a.refreshExpiresAt && Date.now() >= a.refreshExpiresAt)
 }
 
+function refreshDigest(site, refresh) {
+  return authDigest(site.id, refresh)
+}
+
+function loginPendingFile(sessionId) {
+  return join(authDir(), `login-${authDigest(sessionId)}.json`)
+}
+
+function writeLoginPending(site, sessionId, state, url) {
+  const now = Date.now()
+  authWrite(loginPendingFile(sessionId), {
+    site: site.id, loginSessionId: sessionId, state: state.state,
+    authUrl: url, startedAt: now, expiresAt: now + LOGIN_PENDING_MS,
+    platform: site.platform, status: "pending",
+  })
+}
+
+function readLoginPending(site, sessionId) {
+  const got = authRead(loginPendingFile(sessionId))
+  if (!got || got.site !== site.id || got.loginSessionId !== sessionId || !got.state || !got.authUrl) return undefined
+  if (!Number(got.expiresAt) || got.expiresAt <= Date.now()) {
+    authRemove(loginPendingFile(sessionId))
+    return undefined
+  }
+  return got
+}
+
+async function finishLogin(site, pending, signal) {
+  const sessionId = pending.loginSessionId
+  const file = loginPendingFile(sessionId)
+  try {
+    const deadline = Math.min(Number(pending.expiresAt), Date.now() + SIGN_IN.total)
+    const q = encodeURIComponent(pending.state)
+    const token = await poll(site, `/v2/plugin/auth/token?state=${q}`, {}, [11217], deadline, signal, new URL(pending.authUrl).host)
+    if (!token.accessToken) return { type: "failed", error: `${site.name} sent back no token` }
+    let a = merge({}, token)
+    const who = await poll(site, `/v2/plugin/login/account?state=${q}`, {
+      Authorization: "Bearer " + a.access,
+      "X-Domain": domainOf(site, a),
+      "X-No-User-Id": "true",
+      "X-No-Enterprise-Id": "true",
+    }, [12151], deadline, signal)
+    a.uid = who.uid ?? ""
+    const ent = await enterpriseOf(site, a, who)
+    a.enterpriseId = ent.id
+    const result = success(site, a, accountName(who, ent))
+    if (result.type === "success") authRemove(file)
+    return result
+  } catch (e) {
+    if (e?.name === "AbortError") {
+      try { authWrite(file, { ...pending, status: "cancelled" }) } catch {}
+    }
+    return { type: "failed", error: e.message }
+  }
+}
+
 // renew spends a's refresh token, once: those who come while it runs, or
 // within KEEP_RENEWED_MS of it, get what it gave. save keeps the result.
 // Given magpie's client, a renewal in a request is made under the
@@ -438,10 +626,10 @@ function renew(site, a, save, client) {
   if (!client) return spend(site, a, save, key).then((next) => merged(a, next))
   // the spend is shared (renewing) only once the lock is held: magpie's
   // own renewal, holding it, then never waits on one waiting for it
-  return inLock(client, site, async (stored) => {
+  return inLock(client, site, a, async (stored) => {
     // stored holds a token this host spent itself when its save failed
     // (unsavedSignIns): a is newer then, and stored isn't taken
-    const spentHere = (r) => unsavedSignIns.has(site.id + "\n" + r) || renewed.has(site.id + "\n" + r)
+    const spentHere = (r) => unsavedSignIns.has(refreshDigest(site, r)) || renewed.has(site.id + "\n" + r)
     if (stored?.type === "oauth" && stored.access && stored.refresh && stored.refresh !== a.refresh && !spentHere(stored.refresh)) return merged(a, stored)
     const done = renewed.get(key)
     if (done && Date.now() - done.at < KEEP_RENEWED_MS) return merged(a, done.next)
@@ -453,7 +641,8 @@ function renew(site, a, save, client) {
 function spend(site, a, save, key) {
   let r = renewing.get(key)
   if (!r) {
-    r = (async () => {
+    const durableKey = a.refresh.length >= 16 ? refreshDigest(site, a.refresh) : ""
+    const run = async () => {
       const got = await call(at(site, a), "POST", "/v2/plugin/auth/token/refresh", {
         "X-Refresh-Token": a.refresh,
         "X-Auth-Refresh-Source": "plugin",
@@ -466,12 +655,27 @@ function spend(site, a, save, key) {
       if (!got?.accessToken) throw Object.assign(new Error("WorkBuddy gave no refreshed token"), { bare: true })
       const next = merge(a, got)
       renewed.set(key, { next, at: Date.now() })
+      if (durableKey) {
+        try {
+          authWriteSidecar(durableKey, a.refresh, next)
+          authWriteJournal(durableKey, site, a.refresh, next)
+        } catch {}
+      }
       // saved only when WorkBuddy gave another token: a refresh that hands
       // back the same one changes nothing worth a save, and a save in a
       // models listing has magpie read every sign-in again (plugins#1670)
       if (renewedTokens(a, next)) await save?.(next)
       return next
-    })().finally(() => renewing.delete(key))
+    }
+    if (!durableKey) {
+      r = run().finally(() => renewing.delete(key))
+    } else {
+      r = withAuthLock(`renew-${durableKey}`, async () => {
+        const side = authReadSidecar(durableKey, a.refresh)
+        if (side) return merged(a, side.next)
+        return run()
+      }).finally(() => renewing.delete(key))
+    }
     renewing.set(key, r)
   }
   return r
@@ -482,9 +686,14 @@ function spend(site, a, save, key) {
 // (OpenCode, a magpie before it, whose client answers a method it lacks
 // with a stub that never calls fn, or a lock that failed before fn ran)
 // fn runs as before, with nothing stored.
-async function inLock(client, site, fn) {
+async function inLock(client, site, a, fn) {
   const lock = client?.auth?.lock
-  if (typeof lock !== "function") return fn(undefined)
+  const guarded = async (stored) => fn(stored)
+  if (typeof lock !== "function") {
+    // The host has no usable mutual exclusion: fall through to the plugin's
+    // digest-keyed file lock in spend(), never to an unlocked network spend.
+    return guarded(undefined)
+  }
   let ran = false
   let out
   try {
@@ -494,8 +703,12 @@ async function inLock(client, site, fn) {
     })
   } catch (e) {
     if (ran) throw e
+    // A host lock that never entered the callback cannot be trusted for this
+    // spend. Retry under the plugin lock rather than consuming the token.
+    const digest = refreshDigest(site, a.refresh)
+    return withAuthLock(`renew-${digest}`, guarded, AUTH_LOCK_MS)
   }
-  return ran ? out : fn(undefined)
+  return ran ? out : guarded(undefined)
 }
 
 // renewedTokens is whether next, what a refresh of a gave, holds another
@@ -540,7 +753,11 @@ async function saveRenewed(site, client, next, spent) {
     await client.app?.log?.({ body: { service: site.id, level: "error", message: `saving the renewed ${site.name} sign-in: ${why?.message ?? why}; tried again at its next use` } })
   } catch {}
   if (spent) {
-    unsavedSignIns.set(site.id + "\n" + spent, next)
+    const key = refreshDigest(site, spent)
+    unsavedSignIns.set(key, next)
+    if (spent.length >= 16) {
+      try { authWriteJournal(key, site, spent, next) } catch {}
+    }
     if (unsavedSignIns.size > 32) unsavedSignIns.delete(unsavedSignIns.keys().next().value)
   }
   return false
@@ -552,7 +769,7 @@ function unsavedFor(site, a) {
   let next
   const keys = []
   for (let r = a?.refresh, i = 0; r && i < 16; i++) {
-    const k = site.id + "\n" + r
+    const k = refreshDigest(site, r)
     const got = unsavedSignIns.get(k)
     if (!got) break
     keys.push(k)
@@ -560,6 +777,11 @@ function unsavedFor(site, a) {
     r = got.refresh
   }
   return next && { next, keys }
+}
+
+function clearJournal(site, next) {
+  if (!next?.refresh) return
+  try { authRemove(authJournal(refreshDigest(site, next.refresh))) } catch {}
 }
 
 // fresh is the sign-in with an access token that isn't about to end:
@@ -573,7 +795,10 @@ async function fresh(site, client, a) {
   const unsaved = client && a?.source !== "desktop" ? unsavedFor(site, a) : undefined
   if (unsaved) {
     a = merged(a, unsaved.next)
-    if (await saveRenewed(site, client, a)) for (const k of unsaved.keys) unsavedSignIns.delete(k)
+    if (await saveRenewed(site, client, a)) {
+      for (const k of unsaved.keys) unsavedSignIns.delete(k)
+      clearJournal(site, a)
+    }
   }
   const early = !stale(a)
   const key = aheadKey(site, a)
@@ -629,7 +854,10 @@ async function refreshed(site, auth) {
   // when near its end. magpie saves what this gives.
   const unsaved = unsavedFor(site, auth)
   let next = unsaved && merged(auth, unsaved.next)
-  if (unsaved) for (const k of unsaved.keys) unsavedSignIns.delete(k)
+  if (unsaved) {
+    for (const k of unsaved.keys) unsavedSignIns.delete(k)
+    clearJournal(site, next)
+  }
   if (!next || (next.expires && next.expires - Date.now() <= LEAD_MS)) {
     const a = next ?? auth
     if (!refreshable(a)) throw new Error("this WorkBuddy account is signed out; sign in again")
@@ -3287,32 +3515,20 @@ async function browserSignIn(site) {
   // (its signin-callback chunk: platform workbuddy and version >= "5.8.0"),
   // so the 2.0.0 sent before offered no WeCom sign-in (shenyebuwu on Discord)
   url.searchParams.set("version", site.app)
-  url.searchParams.set("loginSessionId", hex())
+  const loginSessionId = hex()
+  url.searchParams.set("loginSessionId", loginSessionId)
+  writeLoginPending(site, loginSessionId, state, url.toString())
   return {
     url: url.toString(),
     instructions: `Sign in to ${site.name} in the browser; this finishes by itself.`,
     method: "auto",
+    loginSessionId,
+    resume: async (_code, { signal } = {}) => finishLogin(site, readLoginPending(site, loginSessionId), signal),
     // magpie hands its signal (it gave up on the sign-in); OpenCode none
     async callback(_code, { signal } = {}) {
-      try {
-        const deadline = Date.now() + SIGN_IN.total
-        const q = encodeURIComponent(state.state)
-        const token = await poll(site, `/v2/plugin/auth/token?state=${q}`, {}, [11217], deadline, signal, url.host)
-        if (!token.accessToken) return { type: "failed", error: `${site.name} sent back no token` }
-        let a = merge({}, token)
-        const who = await poll(site, `/v2/plugin/login/account?state=${q}`, {
-          Authorization: "Bearer " + a.access,
-          "X-Domain": domainOf(site, a),
-          "X-No-User-Id": "true",
-          "X-No-Enterprise-Id": "true",
-        }, [12151], deadline, signal)
-        a.uid = who.uid ?? ""
-        const ent = await enterpriseOf(site, a, who)
-        a.enterpriseId = ent.id
-        return success(site, a, accountName(who, ent))
-      } catch (e) {
-        return { type: "failed", error: e.message }
-      }
+      const pending = readLoginPending(site, loginSessionId)
+      if (!pending) return { type: "failed", error: `${site.name} sign-in session expired; sign in again` }
+      return finishLogin(site, pending, signal)
     },
   }
 }
@@ -3410,7 +3626,7 @@ function desktopSignIn(site) {
     async callback() {
       const d = readDesktop(site)
       if (!d) return { type: "failed", error: notDesktop(site) }
-      return { type: "success", refresh: "", access: "", expires: 0, source: "desktop", accountId: d.name || site.name, uid: d.uid }
+      return { type: "success", refresh: "", access: "", expires: 0, source: "desktop", ownership: "read-only", sourceOwnership: "borrowed", accountId: d.name || site.name, uid: d.uid }
     },
   }
 }
@@ -3518,6 +3734,7 @@ function otherSite(site, a) {
 // list has it signed in to.
 async function importSignIns(site, texts) {
   const results = []
+  const sameUid = new Map()
   for (const text of texts) {
     for (const got of signInsIn(text)) {
       if (got.error) { results.push({ type: "failed", error: got.error }); continue }
@@ -3544,7 +3761,21 @@ async function importSignIns(site, texts) {
         a.uid = who.uid
         const ent = await enterpriseOf(site, a, who)
         if (ent.id) a.enterpriseId = ent.id
-        results.push(success(site, a, accountName(who, ent)))
+        const alternateKey = `${site.id}|${a.uid}|${a.enterpriseId ?? ""}`
+        const imported = success(site, a, accountName(who, ent))
+        if (imported.type === "success") {
+          const prior = sameUid.get(alternateKey)
+          imported.source = "imported"
+          imported.sourceOwnership = "borrowed"
+          if (prior) {
+            imported.ownership = "alternate"
+            imported.alternates = [...(prior.alternates ?? []), prior]
+            const index = results.indexOf(prior)
+            if (index >= 0) results[index] = { ...prior, ownership: "owned", alternates: imported.alternates }
+          } else imported.ownership = "owned"
+          sameUid.set(alternateKey, imported)
+        }
+        results.push(imported)
       } catch (e) {
         results.push({ type: "failed", error: e?.message ?? String(e), ...(name0 ? { accountId: name0 } : {}) })
       }
@@ -3567,7 +3798,7 @@ async function current(site, client, auth) {
   const h = desktopHeld.get(k)
   const a = await fresh(site, null, h && h.expires >= d.expires ? h : d)
   desktopHeld.set(k, a)
-  return a
+  return { ...a, source: "desktop", ownership: "read-only", sourceOwnership: "borrowed" }
 }
 
 // ---- allowance ----------------------------------------------------------------
@@ -6379,7 +6610,8 @@ function makePlugin(site) {
   const offline = offlineKept(site.id)
   // each is the run's and the next's: kept in STATE_FILE (keep), as digests
   // for the system prompts (digestOf)
-  return async ({ client, magpie }) => {
+  return async ({ client, magpie, fetch: redteamFetch }) => {
+    const outbound = typeof redteamFetch === "function" ? redteamFetch : fetch
   // each account's list as last read, for FREE_ONLY: {at, list}
   const lists = new Map()
   const listKey = (a) => `${a.uid ?? ""}|${a.enterpriseId ?? ""}|${a.source === "key" ? a.key : ""}`
@@ -6453,7 +6685,7 @@ function makePlugin(site) {
     const mark = (r) => (ours.add(r), r)
     const ask = async (path, headers, b) => {
       try {
-        return await fetch(endpointOf(site, a) + path, { method: "POST", headers, body: b, signal: init?.signal })
+        return await outbound(endpointOf(site, a) + path, { method: "POST", headers, body: b, signal: init?.signal })
       } catch (e) {
         if (init?.signal?.aborted) throw e
         return mark(speechFailure(502, `${site.name} didn't answer the ${what} request: ${e?.message ?? e}`, "api_error"))
@@ -6714,7 +6946,7 @@ function makePlugin(site) {
               const z = gzipped(completion, b)
               if (z) headers.set("Content-Encoding", "gzip")
               else headers.delete("Content-Encoding")
-              return fetch(moved(site, a, String(req ? req.url : input)), { ...init, method: init?.method ?? req?.method, headers, body: z ?? b }).then(
+              return outbound(moved(site, a, String(req ? req.url : input)), { ...init, method: init?.method ?? req?.method, headers, body: z ?? b }).then(
                 (res) => emptyRefusal(site, a, res, init?.signal),
                 (e) => unanswered(site, a, z ?? b, e, init?.signal),
               )

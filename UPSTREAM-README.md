@@ -3,6 +3,13 @@
 Signs in to the plans of WorkBuddy, Tencent's desktop agent from CodeBuddy.
 It has one provider for each of WorkBuddy's two builds:
 
+This file preserves the upstream project description for reference. It is
+not the release README of this fork. This fork is
+`@nircikt/magpie-workbuddy` 0.1.x; its provider ids and compatibility notes
+are in `README.md`, and its error contract is in `ERROR-CODES.md`. Upstream
+version numbers below describe the source implementation, not the version
+of this package.
+
 | Provider id | Build | API |
 |---|---|---|
 | `workbuddy` | WorkBuddy, the China build (CodeBuddy plan) | `https://copilot.tencent.com/v2` |

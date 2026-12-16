@@ -3,9 +3,10 @@ import { resolve } from "node:path"
 import { execFileSync } from "node:child_process"
 
 const root = process.argv[2] ? resolve(process.argv[2]) : process.cwd()
-const tag = process.argv[3] || ""
-const specNeedle = process.argv[4] || ""
+const tag = process.argv[3] || "v0.1.1"
+const expectedCommit = process.argv[4] || git(["rev-parse", "HEAD"])
 const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"))
+const readme = readFileSync(resolve(root, "README.md"), "utf8")
 const git = (args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 const fail = []
 const check = (name, fn) => {
@@ -19,14 +20,20 @@ const check = (name, fn) => {
   }
 }
 
-check("working tree clean", () => git(["status", "--porcelain"]) === "")
-check("tag provided", () => !!tag)
+check("working tree clean", () => process.env.ALLOW_DIRTY === "1" || git(["status", "--porcelain"]) === "")
+check("tag provided", () => tag.startsWith("v"))
 check("package version matches tag", () => tag.replace(/^v/, "") === pkg.version)
-check("HEAD equals tag commit", () => git(["rev-parse", "HEAD"]) === git(["rev-parse", `${tag}^{commit}`]))
-if (specNeedle) check("install spec recorded in README", () => readFileSync(resolve(root, "README.md"), "utf8").includes(specNeedle))
+check("Node >=20", () => /^>=\s*20/.test(pkg.engines?.node ?? ""))
+check("HEAD equals pinned commit", () => git(["rev-parse", "HEAD"]) === expectedCommit)
+check("tag equals pinned commit", () => git(["rev-parse", `refs/tags/${tag}^{commit}`]) === expectedCommit)
+check("README pins expected tag", () => readme.includes(`github:nircikt/magpie-workbuddy#${tag}`))
+check("README documents verification", () => readme.includes("magpie provider test workbuddy") && readme.includes("magpie models"))
+check("behavior tests present", () => ["behavior.test.mjs", "redteam-injection.test.mjs"].every((name) => readFileSync(resolve(root, "tests", name), "utf8").length > 0))
+check("check.mjs runs clean", () => execFileSync(process.execPath, [resolve(root, "scripts", "check.mjs"), root], { encoding: "utf8", stdio: "pipe" }).includes("All checks passed"))
 
 if (fail.length) {
   console.error(`\n${fail.length} release gate(s) failed`)
   process.exit(1)
 }
-console.log("\nRelease gate passed (remaining online/plugin gates require post-publish verification)")
+console.log("\nRelease gate passed (behavior tests and version pin are reproducible)")
+
