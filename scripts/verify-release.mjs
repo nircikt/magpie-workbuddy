@@ -3,7 +3,7 @@ import { resolve } from "node:path"
 import { execFileSync } from "node:child_process"
 
 const root = process.argv[2] ? resolve(process.argv[2]) : process.cwd()
-const tag = process.argv[3] || "v0.1.1"
+const tag = process.argv[3] || `v${JSON.parse(readFileSync(resolve(process.argv[2] || process.cwd(), "package.json"), "utf8")).version}`
 const expectedCommit = process.argv[4] || git(["rev-parse", "HEAD"])
 const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"))
 const readme = readFileSync(resolve(root, "README.md"), "utf8")

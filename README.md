@@ -6,7 +6,7 @@ Install (authoritative spec):
 
 ```powershell
 magpie plugin rm @magpie-community/opencode-workbuddy-auth
-magpie plugin add github:nircikt/magpie-workbuddy#v0.1.1-fixed
+magpie plugin add github:nircikt/magpie-workbuddy#v0.1.2
 magpie provider on workbuddy
 magpie provider on workbuddy-ai
 ```

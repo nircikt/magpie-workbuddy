@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## 0.1.2
+
+- Unified all upstream helpers on host-injected fetch and added bounded response reads.
+- Added catalog/usage TTL, single-flight and last-known-good caching.
+- Wired journal recovery, atomic stale-lock handoff, import upsert/CAS metadata, and alternate sign-in fallback.
+- Added regression tests for auth transactions, import upsert, transport and cache paths.
+
 ## 0.1.1
 
 - Hardened authentication transactions: persisted browser login sessions, cross-process refresh locking with a 0600 result sidecar, durable renewal recovery journals, and ownership/alternate metadata for desktop and imported sign-ins.
@@ -17,4 +24,3 @@
 - Kept provider ids `workbuddy` and `workbuddy-ai` so existing magpie accounts continue to work.
 - Repackaged as `@nircikt/magpie-workbuddy` for independent release and hardened red-team verification.
 - No MCP tools or MCP capability added.
-

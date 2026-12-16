@@ -27,7 +27,7 @@ ok("no token literals", !/(sk-[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{20,})/.te
 ok("encoding clean", !source.includes("\uFFFD"))
 
 ok("README install spec", readme.includes("magpie plugin add github:nircikt/magpie-workbuddy#"))
-ok("README pins the current release tag", readme.includes("github:nircikt/magpie-workbuddy#v0.1.1-fixed"))
+ok("README pins the current release tag", readme.includes(`github:nircikt/magpie-workbuddy#v${pkg.version}`))
 ok("README documents verification commands", readme.includes("magpie provider test workbuddy") && readme.includes("magpie models"))
 ok("behavior tests exist", existsSync(resolve(root, "tests/behavior.test.mjs")))
 ok("behavior tests exercise error mapping", has("tests/behavior.test.mjs", "11140") && has("tests/behavior.test.mjs", "content_filter") && has("tests/behavior.test.mjs", "DSML"))

@@ -224,15 +224,37 @@ function authAlive(pid) {
 }
 
 // The lock file is created exclusively and carries its owner's pid. A live
-// owner is never displaced; stale locks are removed only after a bounded wait,
-// and only the creator deletes the name it still owns.
-async function withAuthLock(name, run, timeout = AUTH_LOCK_MS) {
-  const dir = authDir()
-  const file = join(dir, `${name}.lock`)
+// owner is never displaced. A stale lock is moved aside with one rename, then
+// reread: competing reclaimers cannot both win, and a lock replaced during
+// the move is restored, so release can never delete a successor's lock.
+function authLockPath(name, dir = AUTH_TX_DIR) { return join(authDir(dir), `${name}.lock`) }
+
+function claimStaleLock(file, dir = AUTH_TX_DIR) {
+  const parked = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.stale`
+  try { renameSync(file, parked) } catch (e) {
+    if (e?.code === "ENOENT") return false
+    throw e
+  }
+  const held = authRead(parked, dir)
+  const alive = authAlive(held?.pid)
+  const age = Date.now() - (Number(held?.at) || statSync(parked).mtimeMs)
+  if (alive === false || (alive === undefined && age > AUTH_LOCK_MS * 2)) {
+    authRemove(parked)
+    return true
+  }
+  try { renameSync(parked, file) } catch (e) {
+    authRemove(parked)
+    if (e?.code !== "EEXIST") throw e
+  }
+  return false
+}
+
+async function withAuthLock(name, run, timeout = AUTH_LOCK_MS, dir = AUTH_TX_DIR) {
+  const file = authLockPath(name, dir)
   const owner = randomBytes(8).toString("hex")
   const until = Date.now() + timeout
+  let fd
   for (;;) {
-    let fd
     try {
       fd = openSync(file, "wx", 0o600)
       writeSync(fd, JSON.stringify({ pid: process.pid, owner, at: Date.now() }))
@@ -243,27 +265,26 @@ async function withAuthLock(name, run, timeout = AUTH_LOCK_MS) {
       if (e?.code !== "EEXIST") throw e
       let stale = false
       try {
-        const held = authRead(file)
-        const alive = authAlive(held?.pid)
-        const age = Date.now() - (Number(held?.at) || statSync(file).mtimeMs)
-        stale = alive === false || (alive === undefined && age > AUTH_LOCK_MS * 2)
+        stale = claimStaleLock(file, dir)
       } catch (err) {
-        if (err?.code === "ENOENT") stale = true
+        if (err?.code !== "ENOENT") throw err
+        stale = true
       }
-      if (stale) {
-        try { unlinkSync(file) } catch {}
-      } else if (Date.now() >= until) {
+      if (stale) { fd = undefined; continue }
+      if (Date.now() >= until) {
         throw Object.assign(new Error("timed out waiting for the authentication lock"), { authLock: true })
-      } else {
-        await sleep(50)
       }
+      await sleep(50)
     }
   }
   closeSync(fd)
+  if (authRead(file, dir)?.owner !== owner) {
+    throw Object.assign(new Error("the authentication lock changed while acquiring it"), { authLock: true })
+  }
   try {
     return await run()
   } finally {
-    if (authRead(file)?.owner === owner) authRemove(file)
+    if (authRead(file, dir)?.owner === owner) authRemove(file)
   }
 }
 
@@ -289,10 +310,17 @@ function authWriteJournal(key, site, spent, next) {
 }
 
 // Restore a rotation whose network spend succeeded but whose save failed. The
-// journal is kept when the host store still holds the spent token; otherwise
-// it is either already applied or superseded and can be discarded.
+// journal is kept until the host store confirms the replacement: get/set
+// failures leave it for a later factory or getAuth call.
 async function authRecoverJournal(site, client) {
   if (typeof client?.auth?.get !== "function" || typeof client?.auth?.set !== "function") return
+  let recovering
+  try { recovering = client.auth.recovering } catch {}
+  if (recovering?.has?.(site.id)) return
+  recovering ??= new Set()
+  try { client.auth.recovering = recovering } catch {}
+  if (recovering.has(site.id)) return
+  recovering.add(site.id)
   let names = []
   try { names = readdirSync(authDir()) } catch { return }
   for (const name of names) {
@@ -302,15 +330,18 @@ async function authRecoverJournal(site, client) {
     if (!entry?.next?.access || entry.site !== site.id || !entry.spent) continue
     try {
       const stored = await client.auth.get({ path: { id: site.id } })
-      if (stored?.refresh === entry.spent || stored?.access === entry.next.access) {
-        let mergedNext = { ...stored, ...entry.next }
-        for (const k of TOKEN_FIELDS) if (!(k in entry.next)) delete mergedNext[k]
-        if (entry.next.refresh === entry.spent) mergedNext.refresh = entry.next.refresh
-        await client.auth.set({ path: { id: site.id }, body: mergedNext })
+      if (stored?.refresh !== entry.spent && stored?.access !== entry.next.access) {
+        authRemove(file)
+        continue
       }
+      const mergedNext = { ...stored, ...entry.next }
+      for (const k of TOKEN_FIELDS) if (!(k in entry.next)) delete mergedNext[k]
+      if (entry.next.refresh === entry.spent) mergedNext.refresh = entry.next.refresh
+      await client.auth.set({ path: { id: site.id }, body: mergedNext })
       authRemove(file)
     } catch {}
   }
+  recovering.delete(site.id)
 }
 const api = (site) => site.endpoint + "/v2"
 
@@ -352,10 +383,52 @@ class WBError extends Error {
   }
 }
 
+const ERROR_BODY_LIMIT = 64 * 1024
+const ERROR_BODY_IDLE_MS = 5_000
+
+// readError reads at most 64 KiB, and gives up when a chunk takes longer than
+// five seconds to arrive. It is for failed requests only: a slow or endless
+// reply body must not hold a chat or a usage card open indefinitely. The
+// reader's signal aborts a fetch body that ignores res.body.cancel().
+async function readError(res) {
+  if (!res?.body) return ""
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  const chunks = []
+  let size = 0
+  let idle
+  const clear = () => {
+    if (idle) clearTimeout(idle)
+    idle = null
+  }
+  const wait = (p) => new Promise((resolve, reject) => {
+    idle = setTimeout(() => {
+      reader.cancel(new DOMException("The operation timed out.", "TimeoutError")).catch(() => {})
+      reject(Object.assign(new Error("the reply body stopped arriving"), { name: "TimeoutError" }))
+    }, ERROR_BODY_IDLE_MS)
+    Promise.resolve(p).then((v) => { clear(); resolve(v) }, (e) => { clear(); reject(e) })
+  })
+  try {
+    for (;;) {
+      const { done, value } = await wait(reader.read())
+      if (done) break
+      const take = value.subarray(0, ERROR_BODY_LIMIT - size)
+      chunks.push(decoder.decode(take, { stream: true }))
+      size += take.byteLength
+      if (size >= ERROR_BODY_LIMIT || take.byteLength < value.byteLength) break
+    }
+    chunks.push(decoder.decode())
+    return chunks.join("")
+  } finally {
+    clear()
+    await reader.cancel().catch(() => {})
+  }
+}
+
 // call makes a request of WorkBuddy's plugin API, which answers
 // {code, msg, data}; a code but 0 is an error.
-async function call(site, method, path, headers = {}, body, signal = AbortSignal.timeout(30000)) {
-  const res = await fetch(site.endpoint + path, {
+async function call(site, method, path, headers = {}, body, signal = AbortSignal.timeout(30000), outFetch) {
+  const res = await (outFetch ?? globalThis.fetch)(site.endpoint + path, {
     method,
     headers: {
       "Content-Type": "application/json",
@@ -366,7 +439,7 @@ async function call(site, method, path, headers = {}, body, signal = AbortSignal
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
   })
-  const text = await res.text()
+  const text = await readError(res)
   let env = {}
   try {
     env = JSON.parse(text)
@@ -576,16 +649,16 @@ function readLoginPending(site, sessionId) {
   return got
 }
 
-async function finishLogin(site, pending, signal) {
+async function finishLogin(outFetch, site, pending, signal) {
   const sessionId = pending.loginSessionId
   const file = loginPendingFile(sessionId)
   try {
     const deadline = Math.min(Number(pending.expiresAt), Date.now() + SIGN_IN.total)
     const q = encodeURIComponent(pending.state)
-    const token = await poll(site, `/v2/plugin/auth/token?state=${q}`, {}, [11217], deadline, signal, new URL(pending.authUrl).host)
+    const token = await poll(outFetch, site, `/v2/plugin/auth/token?state=${q}`, {}, [11217], deadline, signal, new URL(pending.authUrl).host)
     if (!token.accessToken) return { type: "failed", error: `${site.name} sent back no token` }
     let a = merge({}, token)
-    const who = await poll(site, `/v2/plugin/login/account?state=${q}`, {
+    const who = await poll(outFetch, site, `/v2/plugin/login/account?state=${q}`, {
       Authorization: "Bearer " + a.access,
       "X-Domain": domainOf(site, a),
       "X-No-User-Id": "true",
@@ -2439,10 +2512,10 @@ function reportEvents(site, a, t, f, start, end) {
 
 // sendReports posts each body to /v2/report in turn, with the headers the
 // client sends there; failures are dropped.
-async function sendReports(site, a, bodies) {
+async function sendReports(outFetch, site, a, bodies) {
   for (const body of bodies) {
     try {
-      const res = await fetch(endpointOf(site, a) + "/v2/report", {
+      const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + "/v2/report", {
         method: "POST",
         headers: {
           Accept: "application/json, text/plain, */*", "Content-Type": "application/json", "User-Agent": cliAgent(site),
@@ -2464,7 +2537,7 @@ const TAIL = 16384
 // reporting is res with the step's reports sent once its body has been
 // read to the end. A reply cut off before its end, or not read, sends
 // none: the client reports a send it saw answered.
-function reporting(site, a, t, res) {
+function reporting(outFetch, site, a, t, res) {
   if (!res.body || !res.ok || a.source === "key") return res
   const start = Date.now()
   const dec = new TextDecoder()
@@ -2477,7 +2550,7 @@ function reporting(site, a, t, res) {
       },
       flush() {
         tail = (tail + dec.decode()).slice(-TAIL)
-        sendReports(site, a, reportEvents(site, a, t, replyFacts(tail), start, Date.now()))
+        sendReports(outFetch, site, a, reportEvents(site, a, t, replyFacts(tail), start, Date.now()))
       },
     }),
   )
@@ -3437,7 +3510,7 @@ function unreached(site, err, times = 1) {
 
 // asked is path's answer, asked within ms or signal, whichever ends first.
 // The wait is bounded here as well, should a fetch not honour its signal.
-async function asked(site, path, headers, signal, ms) {
+async function asked(outFetch, site, path, headers, signal, ms) {
   const timeout = AbortSignal.timeout(ms)
   const either = signal ? AbortSignal.any([signal, timeout]) : timeout
   let timer
@@ -3445,7 +3518,7 @@ async function asked(site, path, headers, signal, ms) {
     timer = setTimeout(() => reject(new DOMException("The operation timed out.", "TimeoutError")), ms + 1000)
   })
   try {
-    return await Promise.race([call(site, "GET", path, headers, undefined, either), held])
+    return await Promise.race([call(site, "GET", path, headers, undefined, either, outFetch), held])
   } finally {
     clearTimeout(timer)
   }
@@ -3455,7 +3528,7 @@ async function asked(site, path, headers, signal, ms) {
 // that mean "not yet", until deadline or signal (magpie gave up on the
 // sign-in). A request that gets no answer is asked again, up to
 // SIGN_IN.unanswered times in a row, then the sign-in fails saying so.
-async function poll(site, path, headers, retry, deadline, signal, page = "") {
+async function poll(outFetch, site, path, headers, retry, deadline, signal, page = "") {
   let missed = 0
   let notYet = 0
   let last
@@ -3476,7 +3549,7 @@ async function poll(site, path, headers, retry, deadline, signal, page = "") {
       throw new Error(`${site.name} didn't confirm the sign-in within ${mins} minutes; sign in again`)
     }
     try {
-      const data = await asked(site, path, headers, signal, Math.min(SIGN_IN.ask, left))
+      const data = await asked(outFetch, site, path, headers, signal, Math.min(SIGN_IN.ask, left))
       missed = 0
       if (data && Object.keys(data).length) return data
     } catch (e) {
@@ -3493,7 +3566,7 @@ async function poll(site, path, headers, retry, deadline, signal, page = "") {
   }
 }
 
-async function browserSignIn(site) {
+async function browserSignIn(outFetch, site) {
   let state
   try {
     state = await call(site, "POST", `/v2/plugin/auth/state?platform=${encodeURIComponent(site.platform)}`, {
@@ -3523,12 +3596,12 @@ async function browserSignIn(site) {
     instructions: `Sign in to ${site.name} in the browser; this finishes by itself.`,
     method: "auto",
     loginSessionId,
-    resume: async (_code, { signal } = {}) => finishLogin(site, readLoginPending(site, loginSessionId), signal),
+    resume: async (_code, { signal } = {}) => finishLogin(outFetch, site, readLoginPending(site, loginSessionId), signal),
     // magpie hands its signal (it gave up on the sign-in); OpenCode none
     async callback(_code, { signal } = {}) {
       const pending = readLoginPending(site, loginSessionId)
       if (!pending) return { type: "failed", error: `${site.name} sign-in session expired; sign in again` }
-      return finishLogin(site, pending, signal)
+      return finishLogin(outFetch, site, pending, signal)
     },
   }
 }
@@ -3732,9 +3805,21 @@ function otherSite(site, a) {
 // token (an access token alone is kept while it lasts), and the account
 // looked up — the one the file names, else the one WorkBuddy's account
 // list has it signed in to.
-async function importSignIns(site, texts) {
+async function importSignIns(site, texts, client) {
   const results = []
   const sameUid = new Map()
+  const accountKey = (a) => `${site.id}|${a?.uid ?? ""}|${a?.enterpriseId ?? ""}`
+  const existing = new Map()
+  if (typeof client?.auth?.get === "function") {
+    try {
+      const got = await client.auth.get({ path: { id: site.id } })
+      const list = Array.isArray(got) ? got : [got]
+      for (const row of list) {
+        if (row?.type !== "oauth" || !row.uid) continue
+        existing.set(accountKey(row), row)
+      }
+    } catch {}
+  }
   for (const text of texts) {
     for (const got of signInsIn(text)) {
       if (got.error) { results.push({ type: "failed", error: got.error }); continue }
@@ -3747,6 +3832,8 @@ async function importSignIns(site, texts) {
       try {
         const other = otherSite(site, a)
         if (other) throw new Error(`this is a ${other} sign-in; import it under ${other}`)
+        const stored = existing.get(accountKey(a)) ?? (got.who?.uid ? existing.get(`${site.id}|${got.who.uid}|${a.enterpriseId ?? ""}`) : null)
+        if (stored?.refresh && !a.refresh) a.refresh = stored.refresh
         if (refreshable(a)) a = await renew(site, a)
         else if (!a.access || stale(a)) throw new Error(`the sign-in has ended; sign in to ${site.name} again where it came from`)
         let who = got.who
@@ -3761,19 +3848,37 @@ async function importSignIns(site, texts) {
         a.uid = who.uid
         const ent = await enterpriseOf(site, a, who)
         if (ent.id) a.enterpriseId = ent.id
-        const alternateKey = `${site.id}|${a.uid}|${a.enterpriseId ?? ""}`
+        const alternateKey = accountKey(a)
         const imported = success(site, a, accountName(who, ent))
         if (imported.type === "success") {
-          const prior = sameUid.get(alternateKey)
+          let prior = sameUid.get(alternateKey)
+          if (!prior && existing.has(alternateKey)) {
+            const stored = existing.get(alternateKey)
+            prior = {
+              ...stored,
+              type: "success",
+              ownership: "owned",
+              source: stored.source === "desktop" ? "desktop" : "imported",
+              sourceOwnership: stored.source === "desktop" ? "borrowed" : "owned",
+              alternates: [],
+              cas: "upsert",
+              sync: "merged",
+            }
+            results.push(prior)
+          }
           imported.source = "imported"
           imported.sourceOwnership = "borrowed"
+          imported.cas = prior ? "upsert" : "create"
+          imported.sync = prior ? "merged" : "new"
+          imported.ownership = prior ? "alternate" : "owned"
+          imported.alternates = []
           if (prior) {
-            imported.ownership = "alternate"
-            imported.alternates = [...(prior.alternates ?? []), prior]
+            imported.alternates = [...(prior.alternates ?? []).filter((x) => x.access !== imported.access), prior]
             const index = results.indexOf(prior)
-            if (index >= 0) results[index] = { ...prior, ownership: "owned", alternates: imported.alternates }
-          } else imported.ownership = "owned"
+            if (index >= 0) results[index] = { ...prior, ownership: "owned", alternates: imported.alternates, cas: "upsert", sync: "merged" }
+          }
           sameUid.set(alternateKey, imported)
+          existing.set(alternateKey, imported)
         }
         results.push(imported)
       } catch (e) {
@@ -3791,6 +3896,7 @@ const desktopHeld = new Map()
 // current is the sign-in a stored auth names, fresh: WorkBuddy desktop's,
 // read where it keeps it, or one kept here.
 async function current(site, client, auth) {
+  await authRecoverJournal(site, client)
   if (auth?.source !== "desktop") return fresh(site, client, auth)
   const d = readDesktop(site)
   if (!d) throw new Error(notDesktop(site))
@@ -3826,8 +3932,8 @@ const STATUS_TEXT = {
 const statusText = (n) => STATUS_TEXT[n] || `HTTP ${n}`
 
 // meterAsked is the billing API's reply to path, asked with a's sign-in.
-function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout(20000)) {
-  return fetch(endpointOf(site, a) + path, {
+function meterAsked(outFetch, site, a, path, body = {}, signal = AbortSignal.timeout(20000)) {
+  return (outFetch ?? globalThis.fetch)(endpointOf(site, a) + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": "WorkBuddy/" + site.app,
       Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
@@ -3857,11 +3963,11 @@ const byteLength = (b) =>
 // size. A 401 there is the chat's own answer, said as one; anything else
 // leaves err as it was, as does a smaller chat, which the front door
 // answers itself. The chat isn't sent again.
-async function unanswered(site, a, body, err, signal) {
+async function unanswered(outFetch, site, a, body, err, signal) {
   if (signal?.aborted || err?.name === "AbortError" || err?.name === "TimeoutError") throw err
   const size = byteLength(body)
   if (size <= EDGE_READS) throw err
-  const asked = await meterRefusal(site, a)
+  const asked = await meterRefusal(outFetch, site, a)
   if (!asked) throw err
   const mb = (size / (1024 * 1024)).toFixed(1)
   return edgeRefused(site, a, `It closes the connection on a refused request over 2 MiB (this one was ${mb} MiB) instead of answering, which is why it read as ECONNRESET.`, asked.challenge)
@@ -3877,9 +3983,9 @@ async function unanswered(site, a, body, err, signal) {
 // API, as unanswered asks: a 401 there is the chat's answer, taken as a
 // 401 (renewed, else the account marked); anything else leaves res as
 // it was. The chat isn't sent again here.
-async function emptyRefusal(site, a, res, signal) {
+async function emptyRefusal(outFetch, site, a, res, signal) {
   if (res.status !== 550 || signal?.aborted) return res
-  const asked = await meterRefusal(site, a)
+  const asked = await meterRefusal(outFetch, site, a)
   if (!asked) return res
   await res.body?.cancel().catch(() => {})
   return edgeRefused(site, a, "It answered 550 with an empty reply instead of 401.", asked.challenge)
@@ -3889,10 +3995,10 @@ async function emptyRefusal(site, a, res, signal) {
 // (its WWW-Authenticate), or null when it answered otherwise or not at
 // all. The billing API isn't asked with a key: what it answers one is
 // unknown.
-async function meterRefusal(site, a) {
+async function meterRefusal(outFetch, site, a) {
   if (a.source === "key") return null
   try {
-    const res = await meterAsked(site, a, "/billing/meter/get-user-resource-summary", {}, AbortSignal.timeout(20000))
+    const res = await meterAsked(outFetch, site, a, "/billing/meter/get-user-resource-summary", {}, AbortSignal.timeout(20000))
     await res.body?.cancel().catch(() => {})
     return res.status === 401 ? { challenge: res.headers.get("www-authenticate") ?? "" } : null
   } catch {
@@ -3963,6 +4069,16 @@ const refreshRefused = (e) => e instanceof WBError && (e.status === 401 || /inva
 // spent for a refusal, which would sign the app itself out (see
 // desktopSignIn).
 async function reissued(site, client, getAuth, a, began) {
+  const alternates = Array.isArray(a?.alternates) ? a.alternates : []
+  if (alternates.length) {
+    for (const alternate of alternates) {
+      if (!alternate?.access || alternate.refresh === a.refresh) continue
+      try {
+        const next = await current(site, client, { ...alternate, type: "oauth" })
+        if (next?.access && next.access !== a.access) return { a: next }
+      } catch {}
+    }
+  }
   if (a.source === "desktop") {
     desktopHeld.delete(site.id + "|" + a.uid)
     const d = readDesktop(site)
@@ -4052,9 +4168,9 @@ function signedOut(site, a, why, expired, note) {
 
 // meter asks the billing API as magpie's built-in did, its errors said
 // the same: WorkBuddy's message, else its code, else the HTTP status.
-async function meter(site, a, path, body = {}) {
-  const res = await meterAsked(site, a, path, body)
-  const raw = await res.text()
+async function meter(outFetch, site, a, path, body = {}) {
+  const res = await meterAsked(outFetch, site, a, path, body)
+  const raw = await readError(res)
   let env = {}
   let parsed = true
   try {
@@ -4072,6 +4188,11 @@ async function meter(site, a, path, body = {}) {
   const said = { status: res.status, code }
   if (!res.ok) said.invalidToken = invalidToken(res)
   const err = (message) => Object.assign(new Error(message), said)
+  if (!res.ok && (res.status === 429 || res.status >= 500)) {
+    const headers = new Headers(res.headers)
+    headers.set("X-Magpie-Sign-In", "kept")
+    throw new Response(JSON.stringify({ error: { message: statusText(res.status), code: res.status } }), { status: res.status, statusText: res.statusText, headers })
+  }
   if (!res.ok) {
     // what the reply says when it has no msg: another message field of its
     // JSON, else the first ~200 characters of a body that isn't JSON (an
@@ -4111,10 +4232,10 @@ const vendorSaid = (e) => typeof e?.status === "number"
 // upstream failures are asked again twice (the bounded retry quota-hub
 // observed on the billing endpoint; callers may shorten the waits for a
 // test).
-async function checkinOf(site, a, { waits = [0, 0] } = {}) {
+async function checkinOf(outFetch, site, a, { waits = [0, 0] } = {}) {
   let status
   try {
-    status = await meter(site, a, "/v2/billing/meter/checkin-activity-status")
+    status = await meter(outFetch, site, a, "/v2/billing/meter/checkin-activity-status")
   } catch (e) {
     if (e?.code === 1001) return { outcome: "done" }
     // a reply WorkBuddy sent is the day's failed answer; only a request
@@ -4134,7 +4255,7 @@ async function checkinOf(site, a, { waits = [0, 0] } = {}) {
     let i = 0
     while (i < paths.length) {
       try {
-        const got = await meter(site, a, paths[i++])
+        const got = await meter(outFetch, site, a, paths[i++])
         // the claim's own answer, as the built-in hands it on: the credit
         // and streak it granted and what it said, for the card
         const credit = Number(got?.credit)
@@ -4151,7 +4272,7 @@ async function checkinOf(site, a, { waits = [0, 0] } = {}) {
         if (e?.code === 1003) return { outcome: "inactive", message: e.message }
         if (e?.status === 401) {
           try {
-            await meter(site, a, "/billing/meter/get-user-resource-summary")
+            await meter(outFetch, site, a, "/billing/meter/get-user-resource-summary")
           } catch {
             throw e
           }
@@ -5649,11 +5770,11 @@ function enterpriseUsageOf(u) {
 // are: every model counted, as before. It gives back the list it read
 // (null when the read failed, undefined with no windows to mark), so a
 // caller that needs the list too costs the poll no second config request.
-async function spareFree(site, a, windows) {
+async function spareFree(outFetch, site, a, windows) {
   if (!windows.length) return undefined
   let list = null
   try {
-    list = await liveModels(site, a)
+    list = await liveModels(outFetch, site, a)
   } catch {}
   const free = (list ?? []).filter((m) => m.free).map((m) => m.id)
   if (free.length) for (const w of windows) w.notModels = free
@@ -5712,7 +5833,7 @@ const beijing = (ms) => new Date(ms + 8 * 3600_000).toISOString().slice(0, 19).r
 // packagesOf is every package of the account with credits, paid and free,
 // as WorkBuddy's client asks for them: active and used-up (Status 0, 3),
 // up to 10 pages of 200.
-async function packagesOf(site, a, now = Date.now()) {
+async function packagesOf(outFetch, site, a, now = Date.now()) {
   const day = beijing(now).slice(0, 10)
   const lists = [
     ["/billing/meter/get-user-resource-paid-packages", { PackageCodes: PAID_CODES, NeedRenewInfo: true }],
@@ -5721,7 +5842,7 @@ async function packagesOf(site, a, now = Date.now()) {
   const out = []
   for (const [path, extra] of lists) {
     for (let page = 1; page <= 10; page++) {
-      const d = await meter(site, a, path, { PageNumber: page, PageSize: 200, Status: [0, 3], ...extra })
+      const d = await meter(outFetch, site, a, path, { PageNumber: page, PageSize: 200, Status: [0, 3], ...extra })
       const got = d?.Accounts ?? []
       out.push(...got)
       if (got.length < 200 || out.length >= (d?.TotalCount ?? 0)) break
@@ -6041,14 +6162,16 @@ function namesEffort(chat) {
   return chat.reasoning_effort !== undefined || (!!chat.reasoning && typeof chat.reasoning === "object" && chat.reasoning.effort !== undefined)
 }
 
-async function liveModels(site, a) {
+async function liveModels(outFetch, site, a) {
   const headers = new Headers()
   sign(site, a, headers)
   headers.set("User-Agent", cliAgent(site))
   headers.set("X-Requested-With", "XMLHttpRequest")
   headers.set("Accept", "application/json")
-  const res = await fetch(endpointOf(site, a) + "/v3/config", { headers, signal: AbortSignal.timeout(15000) })
-  const env = await res.json().catch(() => ({}))
+  const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + "/v3/config", { headers, signal: AbortSignal.timeout(15000) })
+  const text = await readError(res).catch(() => "")
+  let env = {}
+  try { env = JSON.parse(text) } catch {}
   if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)
   if (env.code) throw new Error(`${site.name}'s config: ${env.msg} (${env.code})`)
   const cfg = env.data ?? {}
@@ -6611,19 +6734,51 @@ function makePlugin(site) {
   // each is the run's and the next's: kept in STATE_FILE (keep), as digests
   // for the system prompts (digestOf)
   return async ({ client, magpie, fetch: redteamFetch }) => {
-    const outbound = typeof redteamFetch === "function" ? redteamFetch : fetch
-  // each account's list as last read, for FREE_ONLY: {at, list}
+    const outbound = typeof redteamFetch === "function" ? redteamFetch : globalThis.fetch
+    const outFetch = (input, init) => outbound(input, init)
+    const recovered = authRecoverJournal(site, client)
+    const getAuthRecovered = async (getAuth) => {
+      const auth = await getAuth()
+      await recovered
+      await authRecoverJournal(site, client)
+      return auth
+    }
+  // Each site's factory has its own maps; the key also carries the realm and
+  // credential, so accounts of one site never share a catalog or its failures.
+  const LIST_TTL = 600_000
+  const LIST_MISS_TTL = 30_000
   const lists = new Map()
-  const listKey = (a) => `${a.uid ?? ""}|${a.enterpriseId ?? ""}|${a.source === "key" ? a.key : ""}`
-  // listed is the account's live list, read again past PRICE_TTL
+  const listFlights = new Map()
+  const listKey = (a) => [site.id, a.uid ?? "", a.enterpriseId ?? "", a.domain ?? "", a.source === "key" ? `key:${a.key}` : `oauth:${a.access ?? ""}`].join("|")
+  // listed is the account's live list: ten minutes of a good read, thirty
+  // seconds of a failed one, and one request shared by all concurrent callers.
+  // The last good list remains available when a later read fails.
   const listed = async (a, fresh = false) => {
     const k = listKey(a)
     const was = lists.get(k)
-    if (!fresh && was && Date.now() - was.at < PRICE_TTL) return was.list
-    const list = await liveModels(site, a)
-    lists.set(k, { at: Date.now(), list })
-    if (lists.size > 64) lists.delete(lists.keys().next().value)
-    return list
+    const now = Date.now()
+    if (!fresh && was?.list && now - was.at < (was.failed ? LIST_MISS_TTL : LIST_TTL)) {
+      return was.list
+    }
+    const flying = listFlights.get(k)
+    if (flying) return flying
+    const run = (async () => {
+      try {
+        const list = await liveModels(outFetch, site, a)
+        lists.set(k, { at: Date.now(), list, good: list, failed: false })
+        if (lists.size > 64) lists.delete(lists.keys().next().value)
+        return list
+      } catch (e) {
+        lists.set(k, { at: Date.now(), failed: true, good: was?.good ?? was?.list, error: e })
+        if (lists.size > 64) lists.delete(lists.keys().next().value)
+        if (was?.good ?? was?.list) return was.good ?? was.list
+        throw e
+      } finally {
+        listFlights.delete(k)
+      }
+    })()
+    listFlights.set(k, run)
+    return run
   }
   // effortList is the list a chat's default effort is read from
   // (withDefaultEffort): listed's, or null when there is none to read — a
@@ -6634,13 +6789,112 @@ function makePlugin(site) {
   const effortList = async (a) => {
     if (a.source === "key" && !remoteConfig(a.key)) return null
     const k = listKey(a)
-    if (Date.now() - (unlisted.get(k) ?? 0) < PRICE_TTL) return null
     try {
       return await listed(a)
     } catch {
       unlisted.set(k, Date.now())
       if (unlisted.size > 64) unlisted.delete(unlisted.keys().next().value)
       return null
+    }
+}
+  // Usage is cached per site, account and credential: 60s for a successful
+  // card, 5s for a failure, and one shared promise for concurrent callers.
+  const USAGE_OK_MS = 60_000
+  const USAGE_FAIL_MS = 5_000
+  const usageCache = new Map()
+  const usageFlights = new Map()
+  const usageKey = (auth) => [site.id, auth?.uid ?? "", auth?.access ?? "", auth?.refresh ?? "", auth?.source ?? "", auth?.type ?? ""].join("|")
+  const usageFailed = (e) => {
+    if (e instanceof Response) return { status: e.status, headers: e.headers, body: e }
+    if (e?.error instanceof Response) return { status: e.error.status, headers: e.error.headers, body: e.error }
+    if (e?.response instanceof Response) return { status: e.response.status, headers: e.response.headers, body: e.response }
+    if (Number.isInteger(e?.status) && e.status >= 400) return { status: e.status, headers: e.headers ? new Headers(e.headers) : new Headers(), body: null }
+    return null
+  }
+  const usageReply = (value, ok) => {
+    const status = value?.status
+    if (status === 429 || status >= 500) {
+      const headers = new Headers(value.headers)
+      headers.set("X-Magpie-Sign-In", "kept")
+      return new Response(value.body ?? JSON.stringify({ error: { message: value.message ?? "upstream refused the usage request", code: status } }), { status, statusText: value.statusText ?? statusText(status), headers })
+    }
+    if (!ok) return { error: value?.message ?? String(value), signIn: "kept" }
+    return value
+  }
+  const usageUncached = async (auth) => {
+    if (auth?.type === "api") return { error: `credits unknown with an API key (WorkBuddy's own client reads none with one); see ${site.keys.replace(/\/profile\/keys$/, "")}`, signIn: "kept" }
+    if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { error: "not signed in", signIn: "kept" }
+    try {
+      let a = await current(site, client, auth)
+      const SUMMARY = "/billing/meter/get-user-resource-summary"
+      let said = "kept"
+      let sum
+      try {
+        sum = await meter(outFetch, site, a, SUMMARY)
+      } catch (e) {
+        if (e instanceof Response) throw e
+        if (e?.status !== 401) throw e
+        const r = await reissued(site, client, getAuth, a, auth.access)
+        if (!r.a) return { error: refusedText(site, a, r.why), signIn: gone(a, r, e.invalidToken) ? "expired" : "kept" }
+        a = r.a
+        try {
+          sum = await meter(outFetch, site, a, SUMMARY)
+        } catch (e) {
+          if (e?.status !== 401) throw e
+          const why = "it refused the token renewed for it too"
+          return { error: refusedText(site, a, why), signIn: a.source !== "desktop" && e.invalidToken ? "expired" : "kept" }
+        }
+        said = "renewed"
+      }
+      const out = usageOf(sum, auth.plan, site)
+      if (!out.windows.length) {
+        let ent = null
+        try {
+          ent = enterpriseUsageOf(await meter(outFetch, site, a, "/billing/meter/get-enterprise-user-usage"))
+        } catch {}
+        if (ent) {
+          await spareFree(outFetch, site, a, [ent])
+          return { plan: auth.plan || "Enterprise", windows: [ent], signIn: said }
+        }
+      }
+      const credits = out.windows.find((w) => w.name === "Credits")
+      const extra = out.windows.find((w) => w.name === "Extra credits")
+      if (credits) {
+        try {
+          const packages = await packagesOf(outFetch, site, a)
+          Object.assign(credits, cycleOf(sum, packages) ?? {})
+          const ofPlan = planCodes(sum, site)
+          if (extra) {
+            Object.assign(credits, runsOutOf(sum, packages, Date.now(), ofPlan) ?? {})
+            Object.assign(extra, runsOutOf(sum, packages, Date.now(), (code) => !ofPlan(code), site) ?? {})
+            const lasting = outlastsOf(sum, packages, Date.parse(credits.resetsAt ?? ""), (code) => !ofPlan(code), site)
+            out.windows.splice(out.windows.findIndex((w) => w.name === "Total credits"), 1, totalOf(credits, extra, lasting))
+          } else {
+            const kinds = kindsOf(sum, site)
+            const more = kinds.plan.total > 0 && kinds.extra.total === 0 ? listedExtra(sum, packages, site) : null
+            Object.assign(credits, runsOutOf(sum, packages, Date.now(), () => true, more ? null : site) ?? {})
+            if (more) {
+              const { runsOutAt, runsOut, ...counts } = more
+              const w = { ...creditWindow("Extra credits", counts), ...(runsOutAt ? { runsOutAt, runsOut } : {}) }
+              const lasting = outlastsOf(sum, packages, Date.parse(credits.resetsAt ?? ""), (code) => !ofPlan(code), site)
+              out.windows.splice(out.windows.indexOf(credits) + 1, 0, w, totalOf(credits, w, lasting))
+            }
+          }
+        } catch {}
+      }
+      const known = await spareFree(outFetch, site, a, out.windows)
+      {
+        const account = a.accountId || a.user || a.uid || ""
+        const wins = site.ai ? [FREE_WINDOW_AI].filter((w) => aiWindowApplies(known, w)) : cnWindows(cnEstimate())
+        for (const win of wins) {
+          const rows = await freeWindowRows(account, Date.now(), process.cwd(), process.env, homedir(), win)
+          const w = win.routed ? routedWindowOf(rows, account, Date.now(), win) : rows && freeWindowOf(rows, account, Date.now(), win)
+          if (w) out.windows.push(w)
+        }
+      }
+      return { ...out, signIn: said }
+    } catch (e) {
+      throw e
     }
   }
   const freeOnly = () => magpie?.option?.(site.id, FREE_ONLY) === true
@@ -6755,7 +7009,7 @@ function makePlugin(site) {
           }
           let ms
           try {
-            ms = await listed(a, true)
+            ms = await listed(a)
           } catch (e) {
             if (freeOnly()) throw e
             return shown(provider.models)
@@ -6767,7 +7021,7 @@ function makePlugin(site) {
         let ms
         try {
           const a = await current(site, client, auth)
-          ms = await listed(a, true)
+          ms = await listed(a)
         } catch (e) {
           // with the switch on, a list without prices would offer models
           // that cost credits: the failure goes up, and magpie keeps the
@@ -6798,7 +7052,10 @@ function makePlugin(site) {
       // renewed as before.
       refreshLead: LEAD_MS,
       rotating: true,
-      refresh: (auth) => refreshed(site, auth),
+      refresh: async (auth) => {
+        await authRecoverJournal(site, client)
+        return refreshed(site, auth)
+      },
       // the account's daily check-in: magpie can run it once a day per
       // account, when its WorkBuddy check-in switch is on; the button in
       // Settings asks right away. China's meter only: the AI build has no
@@ -6810,12 +7067,12 @@ function makePlugin(site) {
       // an outcome only for answers it read and classified.
       ...(site.ai ? {} : {
         async checkin(getAuth) {
-          const auth = await getAuth()
+          const auth = await getAuthRecovered(getAuth)
           // an API key reads no credits (see usage), so it has no day to claim
           if (auth?.type === "api") return { outcome: "ineligible", message: "check-in needs a signed-in account, not an API key" }
           if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { outcome: "failed", message: "not signed in" }
           const a = await current(site, client, auth)
-          return await checkinOf(site, a, { waits: [2000, 4000] })
+          return await checkinOf(outFetch, site, a, { waits: [2000, 4000] })
         },
       }),
       options: [
@@ -6853,7 +7110,7 @@ function makePlugin(site) {
         ...(site.ai ? [] : [cnEstimateOption()]),
       ],
       async loader(getAuth) {
-        const auth = await getAuth()
+        const auth = await getAuthRecovered(getAuth)
         if (auth?.type !== "oauth" && auth?.type !== "api") return {}
         return {
           // no baseURL: a model's own api.url says where it is served —
@@ -6862,7 +7119,7 @@ function makePlugin(site) {
           baseURL: "",
           apiKey: "",
           async fetch(input, init) {
-            const stored = await getAuth()
+            const stored = await getAuthRecovered(getAuth)
             const keyed = stored?.type === "api" ? keyAccount(stored) : null
             if (stored?.type !== "oauth" && !keyed) throw new Error(`${site.name} isn't signed in`)
             let a = keyed ?? (await current(site, client, stored))
@@ -6947,8 +7204,8 @@ function makePlugin(site) {
               if (z) headers.set("Content-Encoding", "gzip")
               else headers.delete("Content-Encoding")
               return outbound(moved(site, a, String(req ? req.url : input)), { ...init, method: init?.method ?? req?.method, headers, body: z ?? b }).then(
-                (res) => emptyRefusal(site, a, res, init?.signal),
-                (e) => unanswered(site, a, z ?? b, e, init?.signal),
+                (res) => emptyRefusal(outFetch, site, a, res, init?.signal),
+                (e) => unanswered(outFetch, site, a, z ?? b, e, init?.signal),
               )
             }
             // a 401 is answered once, on whichever try meets it: by a
@@ -7115,7 +7372,7 @@ function makePlugin(site) {
             // the ids are the ones the chat went with, after any renewal
             const conv = headers.get("X-Conversation-ID") ?? ""
             const t = step && conv ? { ...step, conv, turn: headers.get("X-Conversation-Request-ID") ?? "", message: headers.get("X-Conversation-Message-ID") ?? "" } : null
-            return kept(t ? reporting(site, a, t, told) : told, renewed ? "renewed" : "kept")
+            return kept(t ? reporting(outFetch, site, a, t, told) : told, renewed ? "renewed" : "kept")
           },
         }
       },
@@ -7123,129 +7380,39 @@ function makePlugin(site) {
       // read keeps the sign-in (signIn), as the built-in's neither marked
       // an account lapsed nor cleared it, but for a 401 (gone, below)
       async usage(getAuth) {
-        const auth = await getAuth()
-        // WorkBuddy's own CLI reads no credits with a key, and what the
-        // billing API answers one is unknown, so a key's card says so
-        if (auth?.type === "api") return { error: `credits unknown with an API key (WorkBuddy's own client reads none with one); see ${site.keys.replace(/\/profile\/keys$/, "")}`, signIn: "kept" }
-        if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { error: "not signed in", signIn: "kept" }
-        try {
-          let a = await current(site, client, auth)
-          // the meter has no /v2 prefix, on either site
-          const SUMMARY = "/billing/meter/get-user-resource-summary"
-          // a 401 is answered as a chat's is: once, by a sign-in with
-          // another access token, else the card says WorkBuddy refused
-          // the sign-in and what to do; renewed, a mark comes off
-          let said = "kept"
-          let sum
+        const auth = await getAuthRecovered(getAuth)
+        const k = usageKey(auth)
+        const hit = usageCache.get(k)
+        if (hit && Date.now() - hit.at < (hit.ok ? USAGE_OK_MS : USAGE_FAIL_MS)) return hit.value
+        const flying = usageFlights.get(k)
+        if (flying) return flying
+        const run = (async () => {
+          let value
+          let ok = true
           try {
-            sum = await meter(site, a, SUMMARY)
+            value = await usageUncached(auth)
           } catch (e) {
-            if (e?.status !== 401) throw e
-            const r = await reissued(site, client, getAuth, a, auth.access)
-            if (!r.a) return { error: refusedText(site, a, r.why), signIn: gone(a, r, e.invalidToken) ? "expired" : "kept" }
-            a = r.a
-            try {
-              sum = await meter(site, a, SUMMARY)
-            } catch (e) {
-              if (e?.status !== 401) throw e
-              const why = "it refused the token renewed for it too"
-              return { error: refusedText(site, a, why), signIn: a.source !== "desktop" && e.invalidToken ? "expired" : "kept" }
-            }
-            said = "renewed"
+            ok = false
+            const failed = usageFailed(e)
+            value = failed ?? { message: e?.message ?? String(e) }
           }
-          const out = usageOf(sum, auth.plan, site)
-          // an enterprise account's summary has no packages: its credits
-          // are the enterprise meter's (#1904). A personal account's
-          // refusal of it (10001 "uid or enterpriseID is empty") leaves
-          // the card as the summary said.
-          if (!out.windows.length) {
-            let ent = null
-            try {
-              ent = enterpriseUsageOf(await meter(site, a, "/billing/meter/get-enterprise-user-usage"))
-            } catch {}
-            if (ent) {
-              await spareFree(site, a, [ent])
-              return { plan: auth.plan || "Enterprise", windows: [ent], signIn: said }
-            }
-          }
-          // when the plan's credits start again (cycleOf), and when the credits
-          // left run out, for routing to spend them first (runsOutOf);
-          // a list that can't be read leaves it unknown, the card stands
-          //
-          // Split (usageOf), the plan's cycle is the plan window's alone;
-          // the soonest credits to lapse, of any package, stay on the window
-          // that stops the account, as routing reads none set aside, and
-          // the window set aside says its own.
-          const credits = out.windows.find((w) => w.name === "Credits")
-          const extra = out.windows.find((w) => w.name === "Extra credits")
-          if (credits) {
-            try {
-              const packages = await packagesOf(site, a)
-              Object.assign(credits, cycleOf(sum, packages) ?? {})
-              const ofPlan = planCodes(sum, site)
-              if (extra) {
-                // split by the summary (usageOf): each says its own
-                // packages' soonest lapse, the whole the soonest of both
-                Object.assign(credits, runsOutOf(sum, packages, Date.now(), ofPlan) ?? {})
-                Object.assign(extra, runsOutOf(sum, packages, Date.now(), (code) => !ofPlan(code), site) ?? {})
-                // how many of the extra ones outlast the plan's reset (#1731)
-                const lasting = outlastsOf(sum, packages, Date.parse(credits.resetsAt ?? ""), (code) => !ofPlan(code), site)
-                out.windows.splice(out.windows.findIndex((w) => w.name === "Total credits"), 1, totalOf(credits, extra, lasting))
-              } else {
-                // the summary of the plan's credits alone: the extra ones
-                // only the detail lists have (listedExtra) are their window,
-                // and the whole stops the account, as with the summary's
-                // split (ferock on Discord: WorkBuddy goes on serving an
-                // account at "500 / 500" on its extra credits)
-                const kinds = kindsOf(sum, site)
-                const more = kinds.plan.total > 0 && kinds.extra.total === 0 ? listedExtra(sum, packages, site) : null
-                // with no window of their own, their lapse is the one window's
-                Object.assign(credits, runsOutOf(sum, packages, Date.now(), () => true, more ? null : site) ?? {})
-                if (more) {
-                  const { runsOutAt, runsOut, ...counts } = more
-                  const w = { ...creditWindow("Extra credits", counts), ...(runsOutAt ? { runsOutAt, runsOut } : {}) }
-                  const lasting = outlastsOf(sum, packages, Date.parse(credits.resetsAt ?? ""), (code) => !ofPlan(code), site)
-                  out.windows.splice(out.windows.indexOf(credits) + 1, 0, w, totalOf(credits, w, lasting))
-                }
-              }
-            } catch {}
-          }
-          const known = await spareFree(site, a, out.windows)
-          // each measured model's own window, which the credit meter above
-          // does not show. WorkBuddy AI has one (deepseek, free there, 1e8,
-          // ten days of refusals): the ledger's sum, shown only, set aside.
-          // The China build's (deepseek at about 2e8, charged in credits)
-          // is a card only while WorkBuddy's refusal is in force
-          // (CN_WINDOWS): the vendor's refusal is what stops a model (see
-          // the window definitions above)
-          {
-            const account = a.accountId || a.user || a.uid || ""
-            // known is the list spareFree read for this poll: no request
-            // of its own (none read: shown, as the card names its model and
-            // says it is an estimate)
-            const wins = site.ai ? [FREE_WINDOW_AI].filter((w) => aiWindowApplies(known, w)) : cnWindows(cnEstimate())
-            for (const win of wins) {
-              const rows = await freeWindowRows(account, Date.now(), process.cwd(), process.env, homedir(), win)
-              // CN_ESTIMATE on: a routed card from the sum, or unknown
-              // when the ledger can't be read (routedWindowOf)
-              const w = win.routed ? routedWindowOf(rows, account, Date.now(), win) : rows && freeWindowOf(rows, account, Date.now(), win)
-              if (w) out.windows.push(w)
-            }
-          }
-          return { ...out, signIn: said }
-        } catch (e) {
-          return { error: e?.message ?? String(e), signIn: "kept" }
-        }
+          const reply = usageReply(value, ok)
+          usageCache.set(k, { at: Date.now(), ok, value: reply })
+          if (usageCache.size > 64) usageCache.delete(usageCache.keys().next().value)
+          return reply
+        })().finally(() => usageFlights.delete(k))
+        usageFlights.set(k, run)
+        return run
       },
       // magpie's "Import accounts from a file…" (OpenCode ignores these)
       importFrom: importFrom(site).en,
       importFroms: importFrom(site).froms,
-      import: (texts) => importSignIns(site, Array.isArray(texts) ? texts : [texts]),
+      import: (texts) => importSignIns(site, Array.isArray(texts) ? texts : [texts], client),
       methods: [
         {
           type: "oauth",
           label: `${site.name} account (browser)`,
-          authorize: () => browserSignIn(site),
+          authorize: () => browserSignIn(outFetch, site),
         },
         {
           type: "oauth",
@@ -7262,12 +7429,13 @@ function makePlugin(site) {
       ],
     },
   }
-  }
 }
+
 
 // REFUSED_HINT is what the user can do about WorkBuddy's "Illegal API
 // invocation from an unapproved channel": both builds answer it to a chat
 // holding words they turn away, whatever the headers. Codex's and Claude
+}
 // Code's were the first (magpie #182), DeepSeek Harness's and Claude
 // Desktop's came later (#279, #170), and WorkBuddy reads every message, so
 // it names no client. FLAGGED rewrites the words known; this is for ones it
@@ -7446,7 +7614,7 @@ function requestIdOf(v, at) {
 // then goes as the client's own mistake (400), as it is: a 500 it was
 // answered isn't the account's.
 async function explained(res, elseHint = "") {
-  const text = await res.text()
+  const text = await readError(res).catch(() => "")
   const again = (b) => {
     const headers = new Headers(res.headers)
     headers.delete("content-length")
@@ -7505,4 +7673,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { withAuthLock, authLockPath, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
