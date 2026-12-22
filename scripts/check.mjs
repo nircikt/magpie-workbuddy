@@ -1,5 +1,5 @@
-import { readFileSync, existsSync } from "node:fs"
-import { resolve } from "node:path"
+import { readFileSync, existsSync, readdirSync, statSync } from "node:fs"
+import { resolve, join } from "node:path"
 
 const root = process.argv[2] ? resolve(process.argv[2]) : process.cwd()
 const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"))
@@ -23,8 +23,26 @@ ok("maxConcurrency is 1", pkg.magpie.maxConcurrency === 1)
 ok("upstream exports both plugins", source.includes("export const WorkBuddyAuthPlugin") && source.includes("export const WorkBuddyAIAuthPlugin"))
 ok("no MCP tool text", !/\bmcp\b/i.test([pkg.magpie.name, JSON.stringify(pkg.magpie.providers)].join(" ")))
 ok("no absolute local paths", !/[A-Za-z]:\\\\|C:\\\\Users|D:\\\\DSH/.test(source))
+ok("no single-backslash absolute local paths", !/[A-Za-z]:\\Users\\|D:\\DSH NEXT|C:\\Users/.test(source))
 ok("no token literals", !/(sk-[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{20,})/.test(source))
 ok("encoding clean", !source.includes("\uFFFD"))
+const allFiles = []
+const walk = (dir) => {
+  for (const name of readdirSync(dir)) {
+    if (name === ".git" || name === "node_modules") continue
+    const p = join(dir, name)
+    if (statSync(p).isDirectory()) walk(p)
+    else if (/\.(mjs|js|json|md|ps1|yml|yaml)$/i.test(name)) allFiles.push(p)
+  }
+}
+walk(root)
+ok("all source files encoding clean", allFiles.every((p) => !readFileSync(p, "utf8").includes("\uFFFD")))
+ok("files whitelist includes lib", (pkg.files ?? []).some((x) => x.startsWith("lib")))
+ok("verify-release has no TDZ", (() => {
+  const v = readFileSync(resolve(root, "scripts/verify-release.mjs"), "utf8")
+  return v.indexOf("const git =") < v.indexOf("git([")
+})())
+ok("backup script uses USERPROFILE", !readFileSync(resolve(root, "scripts/backup-magpie-config.ps1"), "utf8").includes("C:\\Users\\c"))
 
 ok("README install spec", readme.includes("magpie plugin add github:nircikt/magpie-workbuddy#"))
 ok("README pins the current release tag", readme.includes(`github:nircikt/magpie-workbuddy#v${pkg.version}`))
@@ -40,5 +58,4 @@ if (problems.length) {
   process.exit(1)
 }
 console.log("\nAll checks passed")
-
 

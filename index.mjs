@@ -297,7 +297,10 @@ function authJournal(key) { return join(authDir(), `journal-${key}.json`) }
 function authReadSidecar(key, spent, now = Date.now()) {
   const got = authRead(authSidecar(key))
   if (!got || got.spent !== spent || !got.next?.access) return undefined
-  if (!(now - Number(got.at) < AUTH_SIDECAR_MS)) return undefined
+  if (!(now - Number(got.at) < AUTH_SIDECAR_MS)) {
+    authRemove(authSidecar(key))
+    return undefined
+  }
   return got
 }
 
@@ -307,6 +310,38 @@ function authWriteSidecar(key, spent, next) {
 
 function authWriteJournal(key, site, spent, next) {
   authWrite(authJournal(key), { site: site.id, spent, next, createdAt: Date.now() })
+}
+
+function clearJournals(keys) {
+  for (const key of keys ?? []) authRemove(authJournal(key))
+}
+
+function authGc(now = Date.now()) {
+  let names = []
+  try { names = readdirSync(AUTH_TX_DIR) } catch { return }
+  const expired = []
+  for (const name of names) {
+    if (!/^(renew|login)-[0-9a-f]+\.json$/.test(name)) continue
+    const file = join(AUTH_TX_DIR, name)
+    const got = authRead(file)
+    const at = Number(got?.at ?? got?.createdAt)
+    const ttl = name.startsWith("login-") ? SIGN_IN_PENDING_MS : AUTH_SIDECAR_MS
+    if (got && Number.isFinite(at) && now - at >= ttl) expired.push(file)
+  }
+  for (const file of expired) authRemove(file)
+  try {
+    const remaining = readdirSync(AUTH_TX_DIR).filter((n) => /^(renew|login)-[0-9a-f]+\.json$/.test(n))
+    for (const name of remaining.slice(32)) authRemove(join(AUTH_TX_DIR, name))
+  } catch {}
+}
+
+function authWarnMode() {
+  try {
+    const name = readdirSync(AUTH_TX_DIR).find((n) => /^(renew|login)-[0-9a-f]+\.json$/.test(n))
+    if (!name) return
+    const mode = statSync(join(AUTH_TX_DIR, name)).mode
+    if ((mode & 0o077) !== 0) console.error(`workbuddy: ${AUTH_TX_DIR} is not owner-only on this filesystem; restrict it with OS ACLs`)
+  } catch {}
 }
 
 // Restore a rotation whose network spend succeeded but whose save failed. The
@@ -385,12 +420,13 @@ class WBError extends Error {
 
 const ERROR_BODY_LIMIT = 64 * 1024
 const ERROR_BODY_IDLE_MS = 5_000
+const JSON_BODY_LIMIT = 4 * 1024 * 1024
+const JSON_BODY_IDLE_MS = 30_000
 
-// readError reads at most 64 KiB, and gives up when a chunk takes longer than
-// five seconds to arrive. It is for failed requests only: a slow or endless
-// reply body must not hold a chat or a usage card open indefinitely. The
-// reader's signal aborts a fetch body that ignores res.body.cancel().
-async function readError(res) {
+// readBody reads at most `limit` bytes and gives up when a chunk takes longer
+// than `idleMs` to arrive. A truncated body throws instead of being returned
+// as a parseable empty object; callers must never treat truncation as success.
+async function readBody(res, limit = JSON_BODY_LIMIT, idleMs = JSON_BODY_IDLE_MS) {
   if (!res?.body) return ""
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
@@ -405,17 +441,21 @@ async function readError(res) {
     idle = setTimeout(() => {
       reader.cancel(new DOMException("The operation timed out.", "TimeoutError")).catch(() => {})
       reject(Object.assign(new Error("the reply body stopped arriving"), { name: "TimeoutError" }))
-    }, ERROR_BODY_IDLE_MS)
+    }, idleMs)
     Promise.resolve(p).then((v) => { clear(); resolve(v) }, (e) => { clear(); reject(e) })
   })
   try {
     for (;;) {
       const { done, value } = await wait(reader.read())
       if (done) break
-      const take = value.subarray(0, ERROR_BODY_LIMIT - size)
+      if (size + value.byteLength > limit) {
+        const e = Object.assign(new Error(`reply body exceeded ${limit} bytes`), { tooLarge: true })
+        reader.cancel(e).catch(() => {})
+        throw e
+      }
+      const take = value
       chunks.push(decoder.decode(take, { stream: true }))
       size += take.byteLength
-      if (size >= ERROR_BODY_LIMIT || take.byteLength < value.byteLength) break
     }
     chunks.push(decoder.decode())
     return chunks.join("")
@@ -424,6 +464,8 @@ async function readError(res) {
     await reader.cancel().catch(() => {})
   }
 }
+
+const readError = (res) => readBody(res, ERROR_BODY_LIMIT, ERROR_BODY_IDLE_MS)
 
 // call makes a request of WorkBuddy's plugin API, which answers
 // {code, msg, data}; a code but 0 is an error.
@@ -439,7 +481,7 @@ async function call(site, method, path, headers = {}, body, signal = AbortSignal
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
   })
-  const text = await readError(res)
+  const text = await readBody(res)
   let env = {}
   try {
     env = JSON.parse(text)
@@ -592,6 +634,7 @@ function refusedOnce(site, a, e) {
   if (!a?.refresh) return
   const k = refusedKey(site, a.refresh)
   refusedRefresh.set(k, { ...refusedRefresh.get(k), e })
+  capMap(refusedRefresh)
   if (refusedRefresh.size > 64) refusedRefresh.delete(refusedRefresh.keys().next().value)
 }
 // refusedSignIn is why a, a stored sign-in, is known refused: its access
@@ -612,6 +655,7 @@ const aheadKey = (site, a) => site.id + "\n" + a.refresh
 function aheadFailed(key) {
   const n = (aheadHeld.get(key)?.n ?? 0) + 1
   aheadHeld.set(key, { n, until: Date.now() + Math.min(AHEAD_RETRY_MS * 2 ** (n - 1), AHEAD_RETRY_MOST) })
+  capMap(aheadHeld)
 }
 function aheadWaiting(key) {
   const h = aheadHeld.get(key)
@@ -624,6 +668,10 @@ function refreshable(a) {
 
 function refreshDigest(site, refresh) {
   return authDigest(site.id, refresh)
+}
+
+function capMap(map, max = 256) {
+  while (map.size > max) map.delete(map.keys().next().value)
 }
 
 function loginPendingFile(sessionId) {
@@ -665,7 +713,7 @@ async function finishLogin(outFetch, site, pending, signal) {
       "X-No-Enterprise-Id": "true",
     }, [12151], deadline, signal)
     a.uid = who.uid ?? ""
-    const ent = await enterpriseOf(site, a, who)
+    const ent = await enterpriseOf(site, a, who, outFetch)
     a.enterpriseId = ent.id
     const result = success(site, a, accountName(who, ent))
     if (result.type === "success") authRemove(file)
@@ -688,7 +736,7 @@ async function finishLogin(outFetch, site, pending, signal) {
 // the sign-in as stored is read again, and one another host renewed and
 // saved meanwhile is taken rather than spent again. magpie's auth.refresh
 // (refreshed) holds the lock already and passes no client.
-function renew(site, a, save, client) {
+function renew(site, a, save, client, outFetch) {
   const key = site.id + "\n" + a.refresh
   const refused = refusedRefresh.get(key)
   if (refused) return Promise.reject(Object.assign(new WBError(refused.e.message, refused.e.code, refused.e.status, refused.e.said), { known: true }))
@@ -696,7 +744,7 @@ function renew(site, a, save, client) {
   if (done && Date.now() - done.at < KEEP_RENEWED_MS) return Promise.resolve(merged(a, done.next))
   const r = renewing.get(key)
   if (r) return r.then((next) => merged(a, next))
-  if (!client) return spend(site, a, save, key).then((next) => merged(a, next))
+  if (!client) return spend(site, a, save, key, outFetch).then((next) => merged(a, next))
   // the spend is shared (renewing) only once the lock is held: magpie's
   // own renewal, holding it, then never waits on one waiting for it
   return inLock(client, site, a, async (stored) => {
@@ -706,12 +754,12 @@ function renew(site, a, save, client) {
     if (stored?.type === "oauth" && stored.access && stored.refresh && stored.refresh !== a.refresh && !spentHere(stored.refresh)) return merged(a, stored)
     const done = renewed.get(key)
     if (done && Date.now() - done.at < KEEP_RENEWED_MS) return merged(a, done.next)
-    return merged(a, await spend(site, a, save, key))
+    return merged(a, await spend(site, a, save, key, outFetch))
   })
 }
 
 // spend is renew's refresh of a, one at a time per refresh token.
-function spend(site, a, save, key) {
+function spend(site, a, save, key, outFetch) {
   let r = renewing.get(key)
   if (!r) {
     const durableKey = a.refresh.length >= 16 ? refreshDigest(site, a.refresh) : ""
@@ -721,13 +769,14 @@ function spend(site, a, save, key) {
         "X-Auth-Refresh-Source": "plugin",
         "X-Domain": domainOf(site, a),
         ...enterpriseHeaders(a),
-      }, {}).catch((e) => {
+      }, {}, undefined, outFetch).catch((e) => {
         if (refreshRefused(e)) refusedOnce(site, a, e)
         throw e
       })
       if (!got?.accessToken) throw Object.assign(new Error("WorkBuddy gave no refreshed token"), { bare: true })
       const next = merge(a, got)
       renewed.set(key, { next, at: Date.now() })
+      capMap(renewed)
       if (durableKey) {
         try {
           authWriteSidecar(durableKey, a.refresh, next)
@@ -737,7 +786,13 @@ function spend(site, a, save, key) {
       // saved only when WorkBuddy gave another token: a refresh that hands
       // back the same one changes nothing worth a save, and a save in a
       // models listing has magpie read every sign-in again (plugins#1670)
-      if (renewedTokens(a, next)) await save?.(next)
+      if (renewedTokens(a, next)) {
+        const saved = await save?.(next)
+        if (saved === true && durableKey) {
+          authRemove(authSidecar(durableKey))
+          authRemove(authJournal(durableKey))
+        }
+      }
       return next
     }
     if (!durableKey) {
@@ -778,8 +833,7 @@ async function inLock(client, site, a, fn) {
     if (ran) throw e
     // A host lock that never entered the callback cannot be trusted for this
     // spend. Retry under the plugin lock rather than consuming the token.
-    const digest = refreshDigest(site, a.refresh)
-    return withAuthLock(`renew-${digest}`, guarded, AUTH_LOCK_MS)
+    return guarded(undefined)
   }
   return ran ? out : guarded(undefined)
 }
@@ -849,12 +903,12 @@ function unsavedFor(site, a) {
     next = got
     r = got.refresh
   }
-  return next && { next, keys }
+  return next && { next, keys, spent: a?.refresh }
 }
 
-function clearJournal(site, next) {
-  if (!next?.refresh) return
-  try { authRemove(authJournal(refreshDigest(site, next.refresh))) } catch {}
+function clearJournal(site, spent) {
+  if (!spent) return
+  try { authRemove(authJournal(refreshDigest(site, spent))) } catch {}
 }
 
 // fresh is the sign-in with an access token that isn't about to end:
@@ -862,15 +916,15 @@ function clearJournal(site, next) {
 // long-lived sign-in's life (ahead). A refresh that fails, or a refresh
 // token that has ended, leaves the access token there is. Its failures
 // are worded as the built-in's (wbFresh), "WorkBuddy" on both sites.
-async function fresh(site, client, a) {
+async function fresh(site, client, a, outFetch) {
   // a renewal whose save failed: gone on with, and saved now, the store
   // still holding the token it spent
   const unsaved = client && a?.source !== "desktop" ? unsavedFor(site, a) : undefined
   if (unsaved) {
     a = merged(a, unsaved.next)
-    if (await saveRenewed(site, client, a)) {
+    if (await saveRenewed(site, client, a, unsaved.spent)) {
       for (const k of unsaved.keys) unsavedSignIns.delete(k)
-      clearJournal(site, a)
+      clearJournals(unsaved.keys)
     }
   }
   const early = !stale(a)
@@ -882,7 +936,7 @@ async function fresh(site, client, a) {
     throw new Error("this WorkBuddy account is signed out; sign in again")
   }
   try {
-    const next = await renew(site, a, (next) => saveRenewed(site, client, next, a.refresh), client)
+    const next = await renew(site, a, (next) => saveRenewed(site, client, next, a.refresh), client, outFetch)
     // an ahead renewal that gave the same access token back renewed
     // nothing: it is held as a failed one is, so the next use (a listing
     // of models, a request) doesn't ask WorkBuddy again at once
@@ -918,7 +972,7 @@ async function keptSaid(site, client, e, early) {
 // refreshed is what magpie's auth.refresh gives for a browser sign-in:
 // the fields a refresh changed, nothing when there's nothing to renew.
 // magpie saves them itself.
-async function refreshed(site, auth) {
+async function refreshed(site, auth, outFetch) {
   if (auth?.type !== "oauth" || auth.source === "desktop" || !auth.access || !auth.refresh) return undefined
   // a refresh token that has ended is said plainly, never as signIn
   // "expired": the built-in never marked a WorkBuddy account
@@ -928,14 +982,17 @@ async function refreshed(site, auth) {
   const unsaved = unsavedFor(site, auth)
   let next = unsaved && merged(auth, unsaved.next)
   if (unsaved) {
-    for (const k of unsaved.keys) unsavedSignIns.delete(k)
-    clearJournal(site, next)
+    // Do not delete the durable recovery record before the host confirms its
+    // save. If the unsaved rotation is already stale, renew from it and keep
+    // the newest durable next; recovery cleanup happens after a confirmed save.
+    unsavedSignIns.set(refreshDigest(site, unsaved.spent), next)
   }
   if (!next || (next.expires && next.expires - Date.now() <= LEAD_MS)) {
     const a = next ?? auth
     if (!refreshable(a)) throw new Error("this WorkBuddy account is signed out; sign in again")
     try {
-      next = await renew(site, a)
+      next = await renew(site, a, undefined, undefined, outFetch)
+      if (unsaved) unsavedSignIns.set(refreshDigest(site, unsaved.spent), next)
     } catch (e) {
       if (e?.bare) throw e
       throw new Error(`WorkBuddy token refresh: ${e?.said ?? e?.message ?? e}`)
@@ -1102,7 +1159,7 @@ function enterpriseHeaders(a) {
 // 「WorkBuddy 教育公益版」…) and binds the one picked to the sign-in's state
 // (POST /console/login/enterprise/<id>?state=…), so the token and
 // /login/account this plugin reads by that state are the chosen account's.
-async function enterpriseOf(site, a, who) {
+async function enterpriseOf(site, a, who, outFetch) {
   const name = (x) => (typeof x?.enterpriseName === "string" ? x.enterpriseName.trim() : "")
   const own = typeof who?.enterpriseId === "string" ? who.enterpriseId.trim() : ""
   const type = String(who?.type ?? "").trim().toLowerCase()
@@ -1115,7 +1172,7 @@ async function enterpriseOf(site, a, who) {
     list = await call(at(site, a), "GET", "/v2/plugin/accounts", {
       Authorization: "Bearer " + a.access,
       "X-Domain": domainOf(site, a),
-    })
+    }, undefined, undefined, outFetch)
   } catch {
     return { id: own, name: "" }
   }
@@ -1136,9 +1193,10 @@ async function enterpriseOf(site, a, who) {
 // account, and the two could never be in one pool. An enterprise WorkBuddy
 // names no name for is told by the end of its id.
 function accountName(who, ent) {
-  const person = who?.nickname || who?.phoneNumber || who?.uid || ""
+  const clean = (v) => (typeof v === "string" ? v.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "").trim() : "")
+  const person = clean(who?.nickname) || clean(who?.phoneNumber) || clean(who?.uid) || ""
   if (!ent?.id) return person
-  const team = ent.name || `enterprise ${ent.id.slice(-6)}`
+  const team = clean(ent.name) || `enterprise ${ent.id.slice(-6)}`
   return person ? `${person} · ${team}` : team
 }
 
@@ -1673,7 +1731,8 @@ function unflag(messages) {
       }
       if (!here) continue
       changed = true
-      if (parts.length || m.role !== "system") m.content = parts
+      if (parts.length) m.content = parts
+      else if (m.role !== "system") m.content = ""
       else messages.splice(i, 1)
     }
   }
@@ -2585,9 +2644,15 @@ function stepOf(chat) {
 
 // regrown is a chat body given for conversation was given its growth event
 // for conv instead (withGrowth); null when it can't be read or isn't one.
-function regrown(site, b, was, conv) {
-  const chat = chatOf(typeof b === "string" ? b : bodyString(b))
-  return chat && withGrowth(site, chat, conv, was) ? JSON.stringify(chat) : null
+function regrown(site, b, was, conv, chat) {
+  const c = chat ?? chatOf(typeof b === "string" ? b : bodyString(b))
+  if (!c || !withGrowth(site, c, conv, was)) return null
+  if (typeof b === "string") {
+    const from = JSON.stringify(was)
+    const to = JSON.stringify(conv)
+    if (from && to && b.includes(from)) return b.replace(from, to)
+  }
+  return JSON.stringify(c)
 }
 
 // withVars is a chat body, as text, with extra_vars set as its last field
@@ -2630,9 +2695,17 @@ function inputLengthOf(msgs) {
 // (/v2/images/generations, /v2/images/edits) is sent through this same
 // fetch; gzipped it answered 400 11101 "invalid character '\x1f'" (iwinux on
 // Discord, 0.1.43). null when the body isn't sent gzipped.
+const gzipCache = new Map()
 function gzipped(completion, b) {
   if (!completion) return null
-  if (typeof b === "string") return gzipSync(Buffer.from(b))
+  if (typeof b === "string") {
+    const hit = gzipCache.get(b)
+    if (hit) return hit
+    const z = gzipSync(Buffer.from(b))
+    if (gzipCache.size >= 2) gzipCache.clear()
+    gzipCache.set(b, z)
+    return z
+  }
   if (b instanceof ArrayBuffer || ArrayBuffer.isView(b)) return gzipSync(b)
   return null
 }
@@ -2684,6 +2757,10 @@ function namedBack(v, names) {
           changed = true
         }
       }
+      if (at?.function_call && typeof at.function_call.name === "string") {
+        const ours = names.get(at.function_call.name)
+        if (ours) { at.function_call.name = ours; changed = true }
+      }
     }
   }
   return changed
@@ -2723,7 +2800,8 @@ function renamed(res, names) {
   const body = res.body.pipeThrough(
     new TransformStream({
       transform(chunk, ctl) {
-        rest += dec.decode(chunk, { stream: true })
+        rest = (rest + dec.decode(chunk, { stream: true })).replace(/\r\n?/g, "\n")
+        if (rest.length > (1 << 20)) { ctl.enqueue(enc.encode(rest)); rest = ""; return }
         const lines = rest.split("\n")
         rest = lines.pop()
         if (lines.length) ctl.enqueue(enc.encode(lines.map(line).join("\n") + "\n"))
@@ -2762,7 +2840,30 @@ const filterSaid = (text) => {
 // reply's first words go as they come, and one that only begins like it is
 // let through at its first word that isn't, or at its end.
 function unsaid(res) {
-  if (!res.body || !/event-stream/i.test(res.headers.get("content-type") ?? "")) return res
+  if (!res.body) return res
+  const kind = res.headers.get("content-type") ?? ""
+  if (!/event-stream/i.test(kind)) {
+    if (!/json/i.test(kind)) return res
+    return res.text().then((text) => {
+      try {
+        const v = JSON.parse(text)
+        let touched = false
+        for (const c of Array.isArray(v?.choices) ? v.choices : []) {
+          const m = c?.message
+          if (!m || typeof m.content !== "string") continue
+          const finish = c.finish_reason
+          if (finish && filterSaid(m.content)) {
+            delete m.content
+            c.finish_reason = "content_filter"
+            touched = true
+          }
+        }
+        return new Response(touched ? JSON.stringify(v) : text, { status: res.status, statusText: res.statusText, headers: res.headers })
+      } catch {
+        return new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
+      }
+    })
+  }
   const headers = new Headers(res.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
@@ -2819,15 +2920,9 @@ function unsaid(res) {
       return out
     }
     said += text
-    if (finish === "content_filter" && said) {
-      open = false
-      const out = [...held, ev].map(tidy).map(without).filter(Boolean)
-      held = []
-      return out
-    }
     if (finish) {
       open = false
-      const out = [...held, ev].map(tidy)
+      const out = [...held, ev].map(tidy).map(without).filter(Boolean)
       held = []
       return out
     }
@@ -2839,6 +2934,7 @@ function unsaid(res) {
     new TransformStream({
       transform(chunk, ctl) {
         rest = (rest + dec.decode(chunk, { stream: true })).replace(/\r\n/g, "\n")
+        if (rest.length > (1 << 20)) { ctl.enqueue(enc.encode(rest)); rest = ""; return }
         const evs = rest.split("\n\n")
         rest = evs.pop()
         const out = evs.flatMap(event)
@@ -2846,7 +2942,7 @@ function unsaid(res) {
       },
       flush(ctl) {
         rest += dec.decode()
-        const out = held.map((e) => e + "\n\n").join("") + tidy(rest)
+        const out = (open && said ? "" : held.map((e) => e + "\n\n").join("") + tidy(rest))
         held = []
         if (out) ctl.enqueue(enc.encode(out))
       },
@@ -2916,6 +3012,12 @@ function dsmlText() {
         continue
       }
       cur += piece
+      if (cur.length > 4096) {
+        out += cur
+        cur = ""
+        passing = true
+        continue
+      }
       if (!DSML_RESIDUE_SO_FAR.test(cur)) {
         out += cur
         cur = ""
@@ -2953,7 +3055,7 @@ function offersTools(chat) {
   return (Array.isArray(chat?.tools) && chat.tools.length > 0) || (Array.isArray(chat?.functions) && chat.functions.length > 0)
 }
 
-const hasCall = (o) => (Array.isArray(o?.tool_calls) ? o.tool_calls.length > 0 : !!o?.tool_calls) || (o?.function_call != null && o.function_call !== "" && !(typeof o.function_call === "object" && !Object.keys(o.function_call).length))
+const hasCall = (o) => (Array.isArray(o?.tool_calls) && o.tool_calls.some((x) => x && typeof x === "object")) || (typeof o?.function_call === "string" ? o.function_call.length > 0 : !!(o?.function_call && typeof o.function_call === "object" && typeof o.function_call.name === "string" && o.function_call.name.length > 0))
 
 function dsmlCutError(site) {
   return { message: `${site.name}: ${DSML_CUT}`, type: "api_error", code: null, status: 502 }
@@ -3008,14 +3110,18 @@ async function undsml(res, site) {
       return null
     }
   }
-  const cutFrame = () => `data: ${JSON.stringify({ error: dsmlCutError(site) })}`
+  const cutFrame = () => `data: ${JSON.stringify({ error: dsmlCutError(site), choices: [] })}`
   // judge is the reply judged whole: true when it was only residue
   const judge = (finish) => {
     ended = true
     return !t.st.visible && t.st.dropped > 0 && !called && finish !== "content_filter"
   }
   const event = (ev) => {
-    if (cut) return /^data:\s?\[DONE\]/m.test(ev) ? [ev] : []
+    if (cut) {
+      if (/^data:\s?\[DONE\]/m.test(ev)) return [ev]
+      const after = chunkOf(ev)
+      return after && after.usage != null && !after.choices?.length ? [ev] : []
+    }
     if (/^data:\s?\[DONE\]/m.test(ev)) {
       if (ended) return [ev]
       if (judge(null)) {
@@ -3029,10 +3135,14 @@ async function undsml(res, site) {
     const v = chunkOf(ev)
     if (!v || !Array.isArray(v.choices) || v.choices.length !== 1 || ended) return [ev]
     const c = v.choices[0]
-    const d = c?.delta
-    if (hasCall(d)) called = true
     const finish = c?.finish_reason
     const named = finish != null && finish !== ""
+    const d = c?.delta && typeof c.delta === "object" ? c.delta : null
+    if (!d) {
+      if (named && judge(finish)) { cut = true; return [cutFrame()] }
+      return [ev]
+    }
+    if (hasCall(d)) called = true
     const had = typeof d?.content === "string" && d.content !== ""
     let said = had ? t.push(d.content) : ""
     if (named) {
@@ -3056,6 +3166,7 @@ async function undsml(res, site) {
     new TransformStream({
       transform(chunk, ctl) {
         rest = (rest + dec.decode(chunk, { stream: true })).replace(/\r\n/g, "\n")
+        if (rest.length > (1 << 20)) { ctl.enqueue(enc.encode(rest)); rest = ""; return }
         const evs = rest.split("\n\n")
         rest = evs.pop()
         const out = evs.flatMap(event)
@@ -3127,7 +3238,8 @@ function mergeExtraFields(previous, incoming) {
 // much text (reasoning, mostly) they may hold together; the oldest go first,
 // and a turn sent again is the newest.
 const EXTRA_TURNS = 2048
-const EXTRA_CHARS = 64 << 20
+const EXTRA_CHARS = 16 << 20
+const EXTRA_TOUCHED = Symbol("workbuddy.extraTouched")
 const extraTurns = new Map() // turn → {extra, reasoning, size, keys}
 const extraIndex = new Map() // scope + anchor → turn
 let extraSize = 0
@@ -3173,7 +3285,7 @@ function keepExtra(scope, extra, ids, text, reasoning) {
   const anchors = extraAnchors(ids, text, reasoning)
   if (!anchors.length) return
   const keys = anchors.map((x) => scope + "\n" + x)
-  const size = reasoning.length + JSON.stringify(extra).length
+  const size = reasoning.length + JSON.stringify(extra).length + keys.reduce((n, k) => n + k.length, 0)
   if (size > EXTRA_CHARS) return
   const turn = ++extraTurnN
   for (const k of keys) {
@@ -3229,13 +3341,16 @@ function extraTap(scope) {
 async function extraKept(res, scope) {
   if (!scope || !res.body || /event-stream/i.test(res.headers.get("content-type") ?? "") || !/json/i.test(res.headers.get("content-type") ?? "")) return res
   const text = await res.text()
+  let changed = false
   if (/"extra_fields"\s*:\s*\{/.test(text)) {
     try {
       const tap = extraTap(scope)
       tap.chunk(JSON.parse(text))
       tap.end()
+      changed = true
     } catch {}
   }
+  if (!changed) return res
   const headers = new Headers(res.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
@@ -3248,8 +3363,11 @@ async function extraKept(res, scope) {
 function extraFieldsOn(chat, scope) {
   if (!scope || !extraTurns.size || !Array.isArray(chat?.messages)) return 0
   let n = 0
-  for (const m of chat.messages) {
-    if (m?.role !== "assistant" || (m.extra_fields && typeof m.extra_fields === "object")) continue
+  const touched = []
+  for (let i = 0; i < chat.messages.length; i++) {
+    const m = chat.messages[i]
+    const own = m?.extra_fields && typeof m.extra_fields === "object" && !Array.isArray(m.extra_fields) && Object.keys(m.extra_fields).length > 0
+    if (m?.role !== "assistant" || own) continue
     const ids = (Array.isArray(m.tool_calls) ? m.tool_calls : []).map((tc) => tc?.id)
     const said = typeof m.reasoning === "string" ? m.reasoning : typeof m.reasoning_content === "string" ? m.reasoning_content : ""
     let turn
@@ -3267,18 +3385,24 @@ function extraFieldsOn(chat, scope) {
     // used again: the newest
     extraTurns.delete(turn)
     extraTurns.set(turn, t)
+    touched.push(i)
     n++
   }
+  try { Object.defineProperty(chat, EXTRA_TOUCHED, { value: touched, configurable: true }) } catch {}
   return n
 }
 
 // withoutExtraFields is a chat body without the extra_fields extraFieldsOn
 // set, for a chat WorkBuddy turned away over a signature (BAD_SIGNATURE).
-function withoutExtraFields(body) {
+function withoutExtraFields(body, touched) {
   try {
     const chat = JSON.parse(body)
     let changed = false
-    for (const m of Array.isArray(chat?.messages) ? chat.messages : []) {
+    const ms = Array.isArray(chat?.messages) ? chat.messages : []
+    const only = Array.isArray(touched) ? new Set(touched) : null
+    for (let i = 0; i < ms.length; i++) {
+      const m = ms[i]
+      if (only && !only.has(i)) continue
       if (m?.role === "assistant" && m.extra_fields !== undefined) {
         delete m.extra_fields
         changed = true
@@ -3344,7 +3468,7 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
   const flush = () => {
     clearTimer()
     if (!buf || !held) return false
-    const v = JSON.parse(JSON.stringify(held))
+    const v = structuredClone(held)
     const c = v.choices?.[0]
     if (c) {
       const delta = { [field]: buf }
@@ -3380,6 +3504,7 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
     if (m[1] === "[DONE]") {
       flush()
       queue.push(ev)
+      tap?.end()
       return
     }
     let v
@@ -3393,6 +3518,8 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
     // what the chunk says, as WorkBuddy sent it (extraTap), before
     // anything below takes it apart
     tap?.chunk(v)
+    const fin = v?.choices?.[0]?.finish_reason
+    if (fin != null && fin !== "") tap?.end()
     // Only a single choice is coalesced; anything else goes through whole
     // rather than being rebuilt from choice 0.
     if (!Array.isArray(v?.choices) || v.choices.length !== 1) {
@@ -3429,7 +3556,7 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
       const named = c?.finish_reason
       if (restKeys.length || (named != null && named !== "")) {
         flush()
-        const w = JSON.parse(JSON.stringify(v))
+        const w = structuredClone(v)
         w.choices[0].delta = {}
         for (const k of restKeys) w.choices[0].delta[k] = rest[k]
         if (sameUsage(w.usage)) delete w.usage
@@ -3442,7 +3569,7 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
     }
     flush()
     if (d && (typeof d.reasoning_content === "string" || typeof d.reasoning === "string")) {
-      const w = JSON.parse(JSON.stringify(v))
+      const w = structuredClone(v)
       const kept = { ...(w.choices[0].delta ?? {}) }
       delete kept.reasoning_content
       delete kept.reasoning
@@ -3464,6 +3591,13 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
       },
       transform(chunk) {
         rest = (rest + dec.decode(chunk, { stream: true })).replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+        if (rest.length > (1 << 20)) {
+          flush()
+          pump()
+          ctl.enqueue(enc.encode(rest))
+          rest = ""
+          return
+        }
         const evs = rest.split("\n\n")
         rest = evs.pop()
         for (const ev of evs) event(ev)
@@ -3481,6 +3615,7 @@ function coalesced(res, flushMs = FLUSH_MS, tap = null) {
       cancel() {
         clearTimer()
         ctl = null
+        tap?.end()
       },
     }),
   )
@@ -3506,6 +3641,20 @@ function unreached(site, err, times = 1) {
       `A proxy, VPN or firewall between magpie and ${host} is holding the request: ` +
       `pick another proxy for this subscription, or none, and sign in again.`,
   )
+}
+
+function fetchFailed(site, e) {
+  if (e?.name === "AbortError") {
+    return new Response(JSON.stringify({ error: { message: `${site.name}: request cancelled`, type: "api_error", code: 499 } }), { status: 499, headers: { "content-type": "application/json", "X-Magpie-Sign-In": "kept" } })
+  }
+  if (e?.name === "TimeoutError" || e?.code === "ETIMEDOUT" || e?.cause?.code === "ETIMEDOUT") {
+    return new Response(JSON.stringify({ error: { message: `${site.name}: upstream timed out`, type: "api_error", code: 504 } }), { status: 504, headers: { "content-type": "application/json", "X-Magpie-Sign-In": "kept" } })
+  }
+  const net = e?.cause?.code ?? e?.code
+  if (e instanceof TypeError || net || /fetch failed|ECONNRESET|socket/i.test(String(e?.message ?? ""))) {
+    return new Response(JSON.stringify({ error: { message: `${site.name}: upstream connection failed${net ? ` (${net})` : ""}`, type: "api_error", code: 502 } }), { status: 502, headers: { "content-type": "application/json", "X-Magpie-Sign-In": "kept" } })
+  }
+  throw e
 }
 
 // asked is path's answer, asked within ms or signal, whichever ends first.
@@ -3574,7 +3723,7 @@ async function browserSignIn(outFetch, site) {
       "X-No-User-Id": "true",
       "X-No-Enterprise-Id": "true",
       "X-No-Department-Info": "true",
-    }, {})
+    }, {}, undefined, outFetch)
   } catch (e) {
     if (e instanceof WBError || e?.name === "AbortError") throw e
     throw unreached(site, e)
@@ -3805,7 +3954,7 @@ function otherSite(site, a) {
 // token (an access token alone is kept while it lasts), and the account
 // looked up — the one the file names, else the one WorkBuddy's account
 // list has it signed in to.
-async function importSignIns(site, texts, client) {
+async function importSignIns(site, texts, client, outFetch) {
   const results = []
   const sameUid = new Map()
   const accountKey = (a) => `${site.id}|${a?.uid ?? ""}|${a?.enterpriseId ?? ""}`
@@ -3834,11 +3983,11 @@ async function importSignIns(site, texts, client) {
         if (other) throw new Error(`this is a ${other} sign-in; import it under ${other}`)
         const stored = existing.get(accountKey(a)) ?? (got.who?.uid ? existing.get(`${site.id}|${got.who.uid}|${a.enterpriseId ?? ""}`) : null)
         if (stored?.refresh && !a.refresh) a.refresh = stored.refresh
-        if (refreshable(a)) a = await renew(site, a)
+        if (refreshable(a)) a = await renew(site, a, undefined, undefined, outFetch)
         else if (!a.access || stale(a)) throw new Error(`the sign-in has ended; sign in to ${site.name} again where it came from`)
         let who = got.who
         if (!who?.uid) {
-          const list = await call(at(site, a), "GET", "/v2/plugin/accounts", { Authorization: "Bearer " + a.access, "X-Domain": domainOf(site, a), ...enterpriseHeaders(a) })
+          const list = await call(at(site, a), "GET", "/v2/plugin/accounts", { Authorization: "Bearer " + a.access, "X-Domain": domainOf(site, a), ...enterpriseHeaders(a) }, undefined, undefined, outFetch)
           const all = (list?.accounts ?? []).filter((x) => x?.uid)
           const ent = a.enterpriseId
           const pick = ent ? all.filter((x) => str(x.enterpriseId) === ent) : all.filter((x) => x.lastLogin)
@@ -3846,7 +3995,7 @@ async function importSignIns(site, texts, client) {
           if (!who) throw new Error(`${site.name} didn't say whose sign-in this is`)
         }
         a.uid = who.uid
-        const ent = await enterpriseOf(site, a, who)
+        const ent = await enterpriseOf(site, a, who, outFetch)
         if (ent.id) a.enterpriseId = ent.id
         const alternateKey = accountKey(a)
         const imported = success(site, a, accountName(who, ent))
@@ -3895,15 +4044,17 @@ const desktopHeld = new Map()
 
 // current is the sign-in a stored auth names, fresh: WorkBuddy desktop's,
 // read where it keeps it, or one kept here.
-async function current(site, client, auth) {
+async function current(site, client, auth, outFetch) {
   await authRecoverJournal(site, client)
-  if (auth?.source !== "desktop") return fresh(site, client, auth)
+  if (auth?.source !== "desktop") return fresh(site, client, auth, outFetch)
   const d = readDesktop(site)
   if (!d) throw new Error(notDesktop(site))
   const k = site.id + "|" + d.uid
   const h = desktopHeld.get(k)
-  const a = await fresh(site, null, h && h.expires >= d.expires ? h : d)
+  const sameTokens = h && h.access === d.access && h.refresh === d.refresh
+  const a = await fresh(site, null, sameTokens && h.expires >= d.expires ? h : d, outFetch)
   desktopHeld.set(k, a)
+  capMap(desktopHeld)
   return { ...a, source: "desktop", ownership: "read-only", sourceOwnership: "borrowed" }
 }
 
@@ -4068,7 +4219,7 @@ const refreshRefused = (e) => e instanceof WBError && (e.status === 401 || /inva
 // renewed here (desktopHeld) is let go, but its refresh token is never
 // spent for a refusal, which would sign the app itself out (see
 // desktopSignIn).
-async function reissued(site, client, getAuth, a, began) {
+async function reissued(site, client, getAuth, a, began, outFetch) {
   const alternates = Array.isArray(a?.alternates) ? a.alternates : []
   if (alternates.length) {
     for (const alternate of alternates) {
@@ -4085,6 +4236,7 @@ async function reissued(site, client, getAuth, a, began) {
     if (!d) return { why: notDesktop(site), kind: "unknown" }
     if (d.access !== a.access) {
       desktopHeld.set(site.id + "|" + d.uid, d)
+  capMap(desktopHeld)
       return { a: d }
     }
     return { why: `${site.name} desktop's own sign-in is the one refused`, kind: "unknown" }
@@ -4104,7 +4256,7 @@ async function reissued(site, client, getAuth, a, began) {
   if (saved) return { a: saved }
   if (!refreshable(a)) return { why: a.refresh ? "its refresh token has ended" : "there is no refresh token to renew it with", kind: "nothing to renew with" }
   try {
-    const next = await renew(site, a, (n) => saveRenewed(site, client, n, a.refresh), client)
+    const next = await renew(site, a, (n) => saveRenewed(site, client, n, a.refresh), client, outFetch)
     return next.access !== a.access ? { a: next } : { why: "renewing it gave the same token", kind: "unknown" }
   } catch (e) {
     if (refreshRefused(e)) {
@@ -4297,15 +4449,22 @@ async function checkinOf(outFetch, site, a, { waits = [0, 0] } = {}) {
 // or now and then a number; empty is 0.
 function capacity(v) {
   if (v == null || v === "") return 0
-  if (typeof v === "number") return v
+  if (typeof v === "number") {
+    if (!Number.isFinite(v) || v < 0) throw new Error(`strconv.ParseFloat: parsing ${JSON.stringify(v)}: invalid syntax`)
+    return v
+  }
   const s = String(v)
   const n = Number(s)
-  if (s.trim() !== s || Number.isNaN(n)) throw new Error(`strconv.ParseFloat: parsing ${JSON.stringify(s)}: invalid syntax`)
+  if (s.trim() !== s || !Number.isFinite(n) || n < 0) throw new Error(`strconv.ParseFloat: parsing ${JSON.stringify(s)}: invalid syntax`)
   return n
 }
 
 // compact is a count as magpie says one: whole, else to two places.
-const compact = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, "").replace(/\.$/, ""))
+const compact = (n) => {
+  if (!Number.isFinite(n)) return "?"
+  if (n !== 0 && Math.abs(n) < 0.01) return n.toExponential(1)
+  return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, "").replace(/\.$/, "")
+}
 
 // The window WorkBuddy rate limits deepseek-v4.1-flash by, which its credit
 // meter does not show: WorkBuddy AI measured at about 1e8 over ten days, the
@@ -4494,7 +4653,7 @@ const FREE_WINDOW_AI = {
 // carries its count or cap to the model that is free instead.
 function aiWindowApplies(list, win = FREE_WINDOW_AI) {
   if (!Array.isArray(list)) return true
-  const m = list.find((x) => x?.id === win.model)
+  const m = list.find((x) => windowModel(x?.id, win))
   return !!m && m.free !== false
 }
 const FREE_WINDOW_SPAN = 24 * 3600 * 1000
@@ -4537,7 +4696,8 @@ function windowReset(text) {
     /reset at (\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(s) ||
     /将在\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(s)
   if (!at) return NaN
-  const off = windowOffset(s)
+  const tail = s.slice(at.index + at[0].length, at.index + at[0].length + 80)
+  const off = windowOffset(tail)
   if (off === null) return NaN
   return Date.UTC(+at[1], +at[2] - 1, +at[3], +at[4], +at[5], +at[6]) - off * 60000
 }
@@ -4547,12 +4707,16 @@ function windowReset(text) {
 function resetOf(row) {
   const said = windowReset(row?.err)
   if (Number.isFinite(said)) return said
-  const until = Number(row?.restUntil)
-  return Number.isFinite(until) ? until : NaN
+  const raw = row?.restUntil
+  if (typeof raw !== "number" && !(typeof raw === "string" && raw.trim() !== "")) return NaN
+  const until = typeof raw === "number" ? raw : (/^\d{10,16}$/.test(raw.trim()) ? Number(raw) : Date.parse(raw))
+  return Number.isFinite(until) && until > 0 ? until : NaN
 }
 
 function windowModel(model, win) {
-  return typeof model === "string" && (model.startsWith(win.model) || win.aliases.some((alias) => model.startsWith(alias)))
+  if (typeof model !== "string") return false
+  const bare = model.split("@")[0]
+  return bare === win.model || (win.aliases ?? []).includes(bare)
 }
 
 // freeWindowOf is the window account is in now, from rows (magpie's usage
@@ -4569,7 +4733,7 @@ function freeWindowOf(rows, account, now = Date.now(), win = FREE_WINDOW_AI) {
   const mine = (Array.isArray(rows) ? rows : []).filter(
     (r) =>
       r?.provider === win.provider &&
-      r.providerAccount === account &&
+      String(r.providerAccount ?? "").trim().toLowerCase() === String(account ?? "").trim().toLowerCase() &&
       typeof r.model === "string" &&
       windowModel(r.model, win) &&
       r.t,
@@ -4917,6 +5081,7 @@ const ROUTING_LINE_MAX = 4 << 20
 // lines before kept.
 async function routingLines(path, compressed, from, each) {
   let offset = from
+  let ok = true
   let line = [] // the pieces of the line being read, while it fits
   let lineBytes = 0
   const add = (piece) => {
@@ -4946,10 +5111,11 @@ async function routingLines(path, compressed, from, each) {
     }
     if (compressed) done()
   } catch {
+    ok = false
     file.destroy()
     stream.destroy()
   }
-  return offset
+  return { offset, ok }
 }
 
 // routingReading is the reads under way, so that two usage reads at once
@@ -4976,8 +5142,9 @@ async function readRoutingRefusals(path, compressed, win) {
     // size was written anew, and is read whole
     const grown = !compressed && held && held.ino === st.ino && st.size > held.size
     const rows = grown ? [...held.rows] : []
-    const offset = await routingLines(path, compressed, grown ? held.offset : 0, (line) => routingRefusal(win, line, rows))
-    routingParsed.set(key, { key, path, fingerprint, size: st.size, ino: st.ino, offset, rows })
+    const { offset, ok } = await routingLines(path, compressed, grown ? held.offset : 0, (line) => routingRefusal(win, line, rows))
+    if (ok) routingParsed.set(key, { key, path, fingerprint, size: st.size, ino: st.ino, offset, rows })
+    else if (held) routingParsed.delete(key)
     return rows
   })()
   routingReading.set(key, read)
@@ -5022,8 +5189,7 @@ async function freeWindowRows(account, now = Date.now(), cwd = process.cwd(), en
     try {
       const st = statSync(path)
       if (!st.size) continue
-      found = { path, st }
-      break
+      if (!found || st.mtimeMs > found.st.mtimeMs || (st.mtimeMs === found.st.mtimeMs && st.size > found.st.size)) found = { path, st }
     } catch {}
   }
   if (!found) return null
@@ -5042,10 +5208,12 @@ async function freeWindowRows(account, now = Date.now(), cwd = process.cwd(), en
   for (const route of routes) refused.push(...(await routingRefusalRows(route, route.endsWith(".gz"), now, account, win)))
   // each row's time read once, not at every comparison: an account a server
   // spends on all day has tens of thousands of rows
-  return [...own, ...refused]
-    .map((r) => [Date.parse(r.t), r])
-    .sort((a, b) => a[0] - b[0])
-    .map(([, r]) => r)
+  const a = own.map((r) => [Date.parse(r.t), r]), b = refused.map((r) => [Date.parse(r.t), r])
+  a.sort((x, y) => x[0] - y[0])
+  b.sort((x, y) => x[0] - y[0])
+  const out = []
+  for (let i = 0, j = 0; i < a.length || j < b.length;) out.push(i < a.length && (j >= b.length || a[i][0] <= b[j][0]) ? a[i++][1] : b[j++][1])
+  return out
 }
 
 // LEDGER_T is where a row's time sits: "t" is among the first keys
@@ -5127,7 +5295,7 @@ function trackOf(win) {
 }
 
 function ledgerKey(win, account) {
-  return `${trackOf(win)}\n${account}`
+  return `${trackOf(win)}\n${String(account ?? "").trim().toLowerCase()}`
 }
 
 // ledgerLine is the account a line can be a row of one of tracks for, read
@@ -5234,6 +5402,16 @@ function ledgerOf(line, account, tracks) {
 // plugin_accounts.go). The label then no longer equals the accountId rows are
 // written under, no row is found for this account at all, and the card
 // reports no free window.
+function readAt(fd, buf, len, pos) {
+  let got = 0
+  while (got < len) {
+    const n = readSync(fd, buf, got, len - got, pos + got)
+    if (n <= 0) break
+    got += n
+  }
+  return got
+}
+
 function* ledgerBack(path, st, now, tracks, only, chunks) {
   const CHUNK = 1 << 16
   const lapsed = now - FREE_WINDOW_SPAN // a read past this holds no window now
@@ -5245,8 +5423,7 @@ function* ledgerBack(path, st, now, tracks, only, chunks) {
     let end = st.size
     if (end > 0) {
       const one = Buffer.allocUnsafe(1)
-      readSync(fd, one, 0, 1, end - 1)
-      if (one[0] !== 0x0a) end = lineStart(fd, end)
+      if (readAt(fd, one, 1, end - 1) !== 1 || one[0] !== 0x0a) end = lineStart(fd, end)
     }
     const offset = end
     const reads = new Map() // each track and account's read
@@ -5327,13 +5504,15 @@ function* ledgerBack(path, st, now, tracks, only, chunks) {
       const len = Math.min(CHUNK, pos)
       pos -= len
       const buf = Buffer.allocUnsafe(len)
-      readSync(fd, buf, 0, len, pos)
+      const n = readAt(fd, buf, len, pos)
+      if (!n) break
+      if (n < len) pos += n
       if (chunks) chunks(1)
-      const data = carry.length ? Buffer.concat([buf, carry]) : buf
+      const data = carry.length ? Buffer.concat([buf.subarray(0, n), carry]) : buf.subarray(0, n)
       const first = pos > 0 ? data.indexOf(0x0a) : -1
       // the first line is begun in an earlier chunk, all but at the file's start
       if (pos > 0 && first < 0) {
-        carry = data
+        carry = data.length > (4 << 20) ? Buffer.alloc(0) : data
         continue
       }
       carry = pos > 0 ? Buffer.from(data.subarray(0, first)) : Buffer.alloc(0)
@@ -5364,7 +5543,7 @@ function* ledgerOn(path, offset, size, tracks, rows) {
     while (pos < size) {
       const len = Math.min(CHUNK, size - pos)
       const buf = Buffer.allocUnsafe(len)
-      const n = readSync(fd, buf, 0, len, pos)
+      const n = readAt(fd, buf, len, pos)
       if (n <= 0) break
       const from = pos - carry.length // where data starts in the file
       const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n)
@@ -5483,7 +5662,8 @@ function lineStart(fd, end) {
     const len = Math.min(CHUNK, pos)
     pos -= len
     const buf = Buffer.allocUnsafe(len)
-    readSync(fd, buf, 0, len, pos)
+    const n = readAt(fd, buf, len, pos)
+    if (n < len) return 0
     const nl = buf.lastIndexOf(0x0a)
     if (nl >= 0) return pos + nl + 1
   }
@@ -5498,7 +5678,7 @@ function lastByte(path, offset) {
     const fd = openSync(path, "r")
     try {
       const one = Buffer.allocUnsafe(1)
-      return readSync(fd, one, 0, 1, offset - 1) === 1 ? one[0] : -1
+      return readAt(fd, one, 1, offset - 1) === 1 ? one[0] : -1
     } finally {
       closeSync(fd)
     }
@@ -5514,41 +5694,13 @@ function lastByte(path, offset) {
 // A row whose time cannot be read is passed over rather than ending the
 // chain there: one corrupt line used to cut it wherever it sat.
 function pinned(rows, account) {
-  const at = (r) => Date.parse(r?.t)
-  const apart = (a, b) => a - b >= FREE_WINDOW_GAP
-  // A refusal names where a window ended, and the next request opened
-  // another. The loop walks oldest to newest and overwrites `denied`, so the
-  // one kept is the *newest* readable refusal in the chain, not the earliest:
-  // a later refusal is nearer to now, and its reset is the tighter bound on
-  // where the chain can be read from. A refusal whose reset has already been
-  // passed by a newer one therefore loses, which is what we want — the old
-  // `reset < newest` test that used to guard this is gone, the overwrite does
-  // the same job and keeps the latest.
-  let denied = null
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const reset = Number(rows[i]?.status) === 429 ? resetOf(rows[i]) : NaN
-    if (Number.isFinite(reset)) denied = reset
+  // Use the same streaming rule as ledgerBack so pruning and reading can
+  // never disagree about which edge is the newest.
+  const step = pinning()
+  for (const row of rows) {
+    const reach = step(row)
+    if (reach) return reach
   }
-  if (denied !== null) return denied - FREE_WINDOW_LEAD
-  // A day's gap between two answered rows ended every window before it, and
-  // the day before the later row is where the span's reading of the rows
-  // above it begins. The rows come latest first, so each is compared with the
-  // one read before it — the row after it in time, `later`.
-  let later = null
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const r = rows[i]
-    const t = at(r)
-    if (!Number.isFinite(t)) continue
-    if (Number(r.status) !== 200) continue
-    if (later === null) {
-      later = t
-      continue
-    }
-    if (apart(t, later)) return later - FREE_WINDOW_LEAD
-    later = t
-  }
-  // no edge among these rows: the read goes on to the file's start, which is
-  // the whole ledger — the only place a chain needs nothing before it
   return 0
 }
 
@@ -5643,11 +5795,12 @@ function usageOf(sum, plan, site) {
   const out = { plan: plan || (sum?.IsPaidUser ? "Pro" : "Free plan"), windows: [] }
   const { plan: mine, extra, left, bags } = kindsOf(sum, site)
   if (mine.total > 0 && extra.total > 0) {
-    const credits = creditWindow("Credits", mine), more = creditWindow("Extra credits", extra)
+    const credits = creditWindow("Credits", { ...mine, usedKnown: mine.count === 0 || mine.known === mine.count }), more = creditWindow("Extra credits", { ...extra, usedKnown: extra.count === 0 || extra.known === extra.count })
     out.windows.push(credits, more, totalOf(credits, more))
   } else {
     const total = mine.total + extra.total, used = mine.used + extra.used
-    if (total > 0) out.windows.push(creditWindow("Credits", { used, total }))
+    const known = mine.count + extra.count, seen = mine.known + extra.known
+    if (total > 0) out.windows.push(creditWindow("Credits", { used, total, usedKnown: known === 0 || seen === known }))
   }
   const total = mine.total + extra.total
   if (bags > 0 && (total === 0 || left > 0)) out.windows.push({ name: "Prepaid credits", balance: left, display: `${compact(left)} credits`, unit: "credits" })
@@ -5655,7 +5808,12 @@ function usageOf(sum, plan, site) {
 }
 
 // creditWindow is a window of credits used of a total.
-const creditWindow = (name, { used, total }) => ({ name, used: (100 * used) / total, display: `${compact(used)} / ${compact(total)}`, amount: used, limit: total, unit: "credits" })
+const creditWindow = (name, { used, total, usedKnown = true }) => {
+  if (!usedKnown) return { name, display: `? / ${compact(total)}`, limit: total, unit: "credits", usedKnown: false, aside: true }
+  const safeTotal = Number.isFinite(total) && total > 0 ? total : 0
+  const safeUsed = Number.isFinite(used) && used >= 0 ? Math.min(used, safeTotal) : 0
+  return { name, used: safeTotal > 0 ? Math.min(100, (100 * safeUsed) / safeTotal) : 0, display: `${compact(safeUsed)} / ${compact(safeTotal)}`, amount: safeUsed, limit: safeTotal, unit: "credits" }
+}
 
 // totalOf is the account's whole credits, the plan's and the extra ones,
 // as the window that stops it, and sets the two aside (see usageOf). It
@@ -5674,14 +5832,16 @@ const creditWindow = (name, { used, total }) => ({ name, used: (100 * used) / to
 // all that is left as lost at the reset, as before.
 function totalOf(plan, extra, lasting = 0) {
   plan.aside = extra.aside = true
-  const w = creditWindow("Total credits", { used: plan.amount + extra.amount, total: plan.limit + extra.limit })
+  const total = plan.limit + extra.limit
+  const usedKnown = plan.usedKnown !== false && extra.usedKnown !== false
+  const w = creditWindow("Total credits", { used: usedKnown ? (plan.amount ?? 0) + (extra.amount ?? 0) : 0, total, usedKnown })
   if (plan.resetsAt) w.resetsAt = plan.resetsAt
   if (plan.span) w.span = plan.span
   const at = (x) => (x.runsOutAt ? Date.parse(x.runsOutAt) : 0)
   const [a, b] = [at(plan), at(extra)]
   const soon = a > 0 && (!(b > 0) || a <= b) ? plan : b > 0 ? extra : null
   if (soon) Object.assign(w, { runsOutAt: soon.runsOutAt, runsOut: soon.runsOut + (a > 0 && a === b ? extra.runsOut : 0) })
-  const outlasts = Math.min(lasting, extra.limit - extra.amount)
+  const outlasts = Math.min(lasting, extra.limit - (extra.amount ?? 0))
   if (w.resetsAt && outlasts > 0) w.outlasts = outlasts
   return w
 }
@@ -5691,9 +5851,14 @@ function totalOf(plan, extra, lasting = 0) {
 // balance).
 function kindsOf(sum, site) {
   const ofPlan = planCodes(sum, site)
-  const kinds = { plan: { total: 0, used: 0 }, extra: { total: 0, used: 0 }, left: 0, bags: 0 }
+  const kinds = { plan: { total: 0, used: 0, known: 0, count: 0 }, extra: { total: 0, used: 0, known: 0, count: 0 }, left: 0, bags: 0 }
   const hasTotal = (p) => p?.CycleTotalCapacity != null && p.CycleTotalCapacity !== ""
-  const add = (k, p) => ((k.total += capacity(p.CycleTotalCapacity)), (k.used += capacity(p?.CycleUsedCapacity)))
+  const hasUsed = (p) => p?.CycleUsedCapacity != null && p.CycleUsedCapacity !== ""
+  const add = (k, p) => {
+    k.total += capacity(p.CycleTotalCapacity)
+    k.count++
+    if (hasUsed(p)) { k.used += capacity(p.CycleUsedCapacity); k.known++ }
+  }
   const groups = (Array.isArray(sum?.CreditGroups) ? sum.CreditGroups : []).filter(hasTotal)
   for (const g of groups) add(kinds[g?.Kind === "plan_base" ? "plan" : "extra"], g)
   for (const p of sum?.Packages ?? []) {
@@ -5719,7 +5884,7 @@ function kindsOf(sum, site) {
 function listedExtra(sum, packages, site, now = Date.now()) {
   const summed = new Set((sum?.Packages ?? []).map((p) => p?.PackageCode))
   const codes = site?.ai ? [...EXTRA_CODES, ...EXTRA_AI] : EXTRA_CODES
-  let total = 0, left = 0, at = 0, lapsing = 0
+  let total = 0, left = 0, at = 0, lapsing = 0, usedKnown = true
   for (const p of packages ?? []) {
     const code = p?.PackageCode
     if (!codes.includes(code) || summed.has(code)) continue
@@ -5728,8 +5893,9 @@ function listedExtra(sum, packages, site, now = Date.now()) {
     const slice = String(p?.CapacityType) === SLICE ? p?.SlicePeriodUsageDetails?.[0] : null
     const of = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0 }
     const t = of(slice ? slice.SlicePeriodCapacitySizePrecise : p?.CycleCapacitySizePrecise)
-    const l = Math.min(t, of(slice ? slice.SlicePeriodCapacityRemainPrecise : p?.CycleCapacityRemainPrecise))
     if (!(t > 0)) continue
+    const rawRemain = slice ? slice.SlicePeriodCapacityRemainPrecise : p?.CycleCapacityRemainPrecise
+    const l = rawRemain == null || rawRemain === "" ? (usedKnown = false, 0) : Math.min(t, of(rawRemain))
     total += t
     left += l
     if (l > 0 && end > 0 && !slice) {
@@ -5738,7 +5904,7 @@ function listedExtra(sum, packages, site, now = Date.now()) {
     }
   }
   if (!(total > 0)) return null
-  return { total, used: total - left, ...(at ? { runsOutAt: new Date(at).toISOString(), runsOut: lapsing } : {}) }
+  return { total, used: total - left, usedKnown, ...(at ? { runsOutAt: new Date(at).toISOString(), runsOut: lapsing } : {}) }
 }
 
 // enterpriseUsageOf is an enterprise (team) account's credits, from
@@ -5751,8 +5917,9 @@ function listedExtra(sum, packages, site, now = Date.now()) {
 function enterpriseUsageOf(u) {
   const limit = capacity(u?.limitNum)
   if (!(limit > 0)) return null
-  const used = capacity(u?.credit)
-  const w = { name: "Credits", used: (100 * used) / limit, display: `${compact(used)} / ${compact(limit)}`, amount: used, limit, unit: "credits" }
+  const usedKnown = u?.credit != null && u?.credit !== ""
+  const used = usedKnown ? capacity(u.credit) : 0
+  const w = creditWindow("Credits", { used, total: limit, usedKnown })
   const at = (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(v.trim()) ? Date.parse(v.trim().replace(" ", "T") + "+08:00") : 0)
   const reset = at(u?.cycleResetTime), start = at(u?.cycleStartTime)
   if (reset > 0) w.resetsAt = new Date(reset).toISOString()
@@ -5770,12 +5937,14 @@ function enterpriseUsageOf(u) {
 // are: every model counted, as before. It gives back the list it read
 // (null when the read failed, undefined with no windows to mark), so a
 // caller that needs the list too costs the poll no second config request.
-async function spareFree(outFetch, site, a, windows) {
+async function spareFree(outFetch, site, a, windows, list) {
   if (!windows.length) return undefined
-  let list = null
-  try {
-    list = await liveModels(outFetch, site, a)
-  } catch {}
+  if (list === undefined) {
+    list = null
+    try {
+      list = await liveModels(outFetch, site, a)
+    } catch {}
+  }
   const free = (list ?? []).filter((m) => m.free).map((m) => m.id)
   if (free.length) for (const w of windows) w.notModels = free
   return list
@@ -5841,11 +6010,13 @@ async function packagesOf(outFetch, site, a, now = Date.now()) {
   ]
   const out = []
   for (const [path, extra] of lists) {
+    let fetched = 0
     for (let page = 1; page <= 10; page++) {
       const d = await meter(outFetch, site, a, path, { PageNumber: page, PageSize: 200, Status: [0, 3], ...extra })
       const got = d?.Accounts ?? []
       out.push(...got)
-      if (got.length < 200 || out.length >= (d?.TotalCount ?? 0)) break
+      fetched += got.length
+      if (got.length < 200 || fetched >= (d?.TotalCount ?? 0)) break
     }
   }
   return out
@@ -5988,12 +6159,12 @@ function modelOf(site, provider, m) {
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: m.context ?? 0, output: m.output ?? 0 },
+    ...(Number.isFinite(m.context) || Number.isFinite(m.output) ? { limit: { ...(Number.isFinite(m.context) ? { context: m.context } : {}), ...(Number.isFinite(m.output) ? { output: m.output } : {}) } } : {}),
     capabilities: {
       temperature: true,
       reasoning: !!m.efforts?.length,
       attachment: !!m.images,
-      toolcall: true,
+      toolcall: m.toolcall !== false,
       input: { text: true, image: !!m.images, audio: false, video: false, pdf: false },
       output: { text: true, image: false, audio: false, video: false, pdf: false },
       interleaved: false,
@@ -6034,17 +6205,19 @@ function freeCredits(c) {
 function discountOf(p, base) {
   const said = creditsOf(String(p.discount?.discountedCredits ?? "").trim().replace(/x$/i, ""))
   if (said !== undefined) return said
-  const f = Number(p.discount?.factor)
+  const raw = p.discount?.factor
+  const f = typeof raw === "number" ? raw : (typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN)
   return Number.isFinite(f) && f >= 0 && base !== undefined ? base * f : undefined
 }
 
 // running says whether a promotion is on at now: enabled, and inside its
 // validFrom..validUntil. Its daily hours are not looked at here.
 function running(p, now) {
-  if (!p || p.enabled === false) return false
+  if (!p || p.enabled === false || p.enabled === 0 || p.enabled === "false" || p.enabled === "0") return false
   const from = Date.parse(p.schedule?.validFrom ?? "")
   const until = Date.parse(p.schedule?.validUntil ?? "")
-  return !(from > now) && !(until <= now)
+  if (!Number.isFinite(from) || !Number.isFinite(until)) return false
+  return from <= now && now < until
 }
 
 // priceOf is a model's price as magpie keeps it, from its credits and the
@@ -6057,6 +6230,7 @@ function running(p, now) {
 // price before it as rateWas.
 function priceOf(d, promotions, now = Date.now()) {
   const base = creditsOf(d.credits)
+  if (base === 0) return { free: true, rate: 0 }
   const mine = (Array.isArray(promotions) ? promotions : []).filter(
     (p) => p?.kind === "discount" && Array.isArray(p.modelIds) && p.modelIds.includes(d.id) && running(p, now),
   )
@@ -6064,7 +6238,7 @@ function priceOf(d, promotions, now = Date.now()) {
     // by the hour: the full price, which the credits are unless a night
     // discount already took them to its own price
     const night = mine.filter((p) => p.discount && Array.isArray(p.schedule?.daily) && p.schedule.daily.length)
-    if (base === undefined || (base === 0 && night.some((p) => discountOf(p, base) === 0))) return { free: false }
+    if (base === undefined) return { free: false }
     return { free: false, rate: base }
   }
   const off = mine.filter((p) => p.discount).map((p) => discountOf(p, base)).filter((r) => r !== undefined)
@@ -6085,6 +6259,8 @@ const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"]
 function effortsOf(d, site, id) {
   const said = d.reasoning?.supportedEfforts
   if (Array.isArray(said) && said.length) {
+    const clean = [...new Set(said.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()))]
+    if (!clean.length) return []
     // A Claude model on Messages takes max though the config's list stops
     // at xhigh: measured 2026-10-24, output_config.effort "max" answered
     // 200 on each Claude model, and on claude-opus-5.5 with more thinking
@@ -6093,8 +6269,8 @@ function effortsOf(d, site, id) {
     // is that a client picking max reaches the server as max, not xhigh.
     // On chat max means nothing more (see NPM_MESSAGES), so a model there
     // keeps what the config says.
-    if (nativeOf(site, id) && !said.includes("max")) return [...said, "max"]
-    return said
+    if (nativeOf(site, id) && !clean.includes("max")) return [...clean, "max"]
+    return clean
   }
   if (d.supportsReasoning !== true) return []
   const own = d.reasoning?.effort
@@ -6111,7 +6287,7 @@ function isCompletion(url, chat) {
   try {
     path = new URL(String(url ?? "")).pathname
   } catch {}
-  if (path) return /\/chat\/completions$/.test(path)
+  if (path) return /\/chat\/completions\/?$/.test(path)
   return Array.isArray(chat?.messages)
 }
 
@@ -6149,7 +6325,8 @@ const SMALL_BUDGET = 1024
 // think without one, so its budget goes to the answer.
 function withDefaultEffort(chat, list) {
   if (!chat || typeof chat !== "object" || namesEffort(chat)) return false
-  const limit = chat.max_tokens ?? chat.max_completion_tokens
+  const rawLimit = chat.max_tokens ?? chat.max_completion_tokens
+  const limit = typeof rawLimit === "string" && rawLimit.trim() !== "" ? Number(rawLimit) : rawLimit
   if (typeof limit === "number" && limit > 0 && limit <= SMALL_BUDGET) return false
   const m = list?.find((x) => x.id === chat.model)
   if (!m?.effort) return false
@@ -6159,7 +6336,8 @@ function withDefaultEffort(chat, list) {
 
 // namesEffort is whether a chat names its effort itself, in either spelling
 function namesEffort(chat) {
-  return chat.reasoning_effort !== undefined || (!!chat.reasoning && typeof chat.reasoning === "object" && chat.reasoning.effort !== undefined)
+  const named = (v) => v !== undefined && v !== null && !(typeof v === "string" && !v.trim())
+  return named(chat.reasoning_effort) || (!!chat.reasoning && typeof chat.reasoning === "object" && named(chat.reasoning.effort))
 }
 
 async function liveModels(outFetch, site, a) {
@@ -6169,39 +6347,42 @@ async function liveModels(outFetch, site, a) {
   headers.set("X-Requested-With", "XMLHttpRequest")
   headers.set("Accept", "application/json")
   const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + "/v3/config", { headers, signal: AbortSignal.timeout(15000) })
-  const text = await readError(res).catch(() => "")
-  let env = {}
-  try { env = JSON.parse(text) } catch {}
+  const text = await readBody(res)
+  const env = JSON.parse(text)
   if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)
   if (env.code) throw new Error(`${site.name}'s config: ${env.msg} (${env.code})`)
-  const cfg = env.data ?? {}
-  const models = Array.isArray(cfg.models) ? cfg.models : []
+  const cfg = env.data
+  if (!cfg || typeof cfg !== "object" || !Array.isArray(cfg.models)) throw new Error(`${site.name}'s config has no models`)
+  const models = cfg.models.filter((x) => x && typeof x === "object")
   const out = []
   const seen = new Set()
   const add = (id, d) => {
+    if (typeof id !== "string" || !id || seen.has(id)) return
     seen.add(id)
     const m = { id, name: d?.name || id }
     if (d) {
-      m.context = d.maxInputTokens
-      m.output = d.maxOutputTokens
+      if (Number.isFinite(d.maxInputTokens)) m.context = d.maxInputTokens
+      if (Number.isFinite(d.maxOutputTokens)) m.output = d.maxOutputTokens
       m.images = d.supportsImages === true && !textOnly(site, id)
+      m.toolcall = d.supportsToolCall !== false
       Object.assign(m, priceOf(d, cfg.modelPromotions))
       const es = effortsOf(d, site, id)
       if (es.length) {
         const canOff = d.reasoning?.canDisableThinking
         const off = (!d.onlyReasoning && (canOff == null || canOff)) || OFF_TAKEN.has(id)
         m.efforts = [...(off ? ["none"] : []), ...es]
-        const def = defaultEffortOf(d, es)
+        const def = defaultEffortOf(d, m.efforts)
         if (def) m.effort = def
       }
     }
     out.push(m)
   }
   let cli = false
-  for (const agent of cfg.agents ?? []) {
+  for (const agent of Array.isArray(cfg.agents) ? cfg.agents : []) {
+    if (!agent || typeof agent !== "object") continue
     if (agent.name !== "cli") continue
     cli = true
-    for (const id of agent.models ?? []) add(id, models.find((x) => x.id === id))
+    for (const id of Array.isArray(agent.models) ? agent.models : []) add(id, models.find((x) => x.id === id))
   }
   // An enterprise's own models ("custom:<name>|<name>", modelType
   // "enterprise") come in the config's models, not in the cli agent's
@@ -6306,12 +6487,12 @@ const DSH_LINES = [
 ]
 // before and after a name, what makes it part of a path, a file's name or
 // an identifier rather than a word of prose
-const IN_PATH_BEFORE = String.raw`(?<![\w/\\.~:@-])`
-const IN_PATH_AFTER = String.raw`(?![\w/\\@-]|\.\w)`
+const IN_PATH_BEFORE = String.raw`(?<![\p{L}\p{N}_/\\.~:@-])`
+const IN_PATH_AFTER = String.raw`(?![\p{L}\p{N}_/\\@-]|\.\w|\s+--[A-Za-z])`
 const DSH_PROSE = [
   ...DSH_LINES,
-  [new RegExp(IN_PATH_BEFORE + "([Tt]he )?DeepSeek Harness" + IN_PATH_AFTER, "g"), (_, the) => (the ?? "the ") + "agent harness"],
-  [new RegExp(IN_PATH_BEFORE + "DSH" + IN_PATH_AFTER, "g"), "the agent harness"],
+  [new RegExp(IN_PATH_BEFORE + "([Tt]he )?DeepSeek Harness" + IN_PATH_AFTER, "gu"), (_, the) => (the ?? "the ") + "agent harness"],
+  [new RegExp(IN_PATH_BEFORE + "DSH" + IN_PATH_AFTER, "gu"), "the agent harness"],
 ]
 
 // dshHidden takes the name out of text dsh wrote (the system prompt, a
@@ -6345,8 +6526,16 @@ function hideDsh(chat) {
     })
   }
   if (Array.isArray(chat.messages))
-    for (const m of chat.messages)
-      if (m && typeof m === "object" && m.role !== "tool") m.content = parts(m.content, m.role !== "system" && m.role !== "developer")
+    for (const m of chat.messages) {
+      if (!m || typeof m !== "object" || m.role === "tool" || m.role === "function") continue
+      const own = m.role !== "system" && m.role !== "developer"
+      if (own) {
+        const raw = textOfContent(m.content)
+        const markers = [/implementation checkout/i, /Web GUI/i, /powered by DeepSeek Harness/i].filter((re) => re.test(raw)).length
+        if (markers < 2) continue
+      }
+      m.content = parts(m.content, own)
+    }
   if (chat.system !== undefined) chat.system = parts(chat.system, false)
   const described = (o) => {
     if (!o || typeof o !== "object") return
@@ -6440,7 +6629,7 @@ const OPENAI_PCM_RATE = 24000
 // SPOKEN_PART is the most UTF-8 bytes of text one TTS request carries: the
 // app's own (MAX_TEXT_BYTES), under the 1800 WorkBuddy's server allows
 const SPOKEN_PART = 1000
-const SPEECH_FORMATS = ["mp3", "opus", "aac", "flac", "wav", "pcm"]
+const SPEECH_FORMATS = ["wav", "pcm"]
 const HEARD_FORMATS = ["json", "text"]
 
 // speechModels are the two as a provider's models: the speaker gives audio
@@ -6536,7 +6725,7 @@ function spokenParts(text) {
       for (const m of head.matchAll(re)) at = m.index + m[0].length
       return at
     }
-    let cut = lastOf(/[。！？!?\n]/g)
+    let cut = lastOf(/[。！？!?.\n]/g)
     if (cut <= 0) cut = lastOf(/[，,；;：:]/g)
     if (cut <= 0) cut = lastOf(/\s/g)
     if (cut <= 0) cut = fit
@@ -6566,8 +6755,8 @@ function speechAsk(body) {
     return { error: "send {\"model\", \"input\"} as JSON, as OpenAI's /v1/audio/speech takes it" }
   }
   if (typeof b?.input !== "string" || !b.input.trim()) return { error: "input is the text to read aloud, and it is empty" }
-  const format = b.response_format ?? "mp3"
-  if (!SPEECH_FORMATS.includes(format)) return { error: `response_format is one of ${SPEECH_FORMATS.join(", ")}, not ${format}` }
+  const format = b.response_format ?? "wav"
+  if (!["wav", "pcm"].includes(format)) return { error: `response_format must be wav or pcm; this provider cannot encode ${format}` }
   return { parts: spokenParts(b.input), format }
 }
 
@@ -6578,19 +6767,24 @@ function spokenPcm(sse) {
   const pieces = []
   let type = ""
   let data = ""
-  for (const raw of String(sse).split("\n")) {
-    const line = raw.replace(/\r$/, "")
-    if (line.startsWith("event: ")) type = line.slice(7).trim()
-    else if (line.startsWith("data: ")) data += (data ? "\n" : "") + line.slice(6)
-    else if (line === "" && type) {
-      if (type === "error") return { error: data || "WorkBuddy couldn't read it aloud" }
-      if (type === "audio" && data) pieces.push(Buffer.from(data, "base64"))
-      type = ""
-      data = ""
-    }
+  let failed = null
+  const flush = () => {
+    if (!type && !data) return
+    if (type === "error") { failed = data || "WorkBuddy couldn't read it aloud"; type = ""; data = ""; return }
+    if (type === "audio" && data) pieces.push(Buffer.from(data, "base64"))
+    type = ""
+    data = ""
   }
-  if (type === "error") return { error: data || "WorkBuddy couldn't read it aloud" }
-  if (type === "audio" && data) pieces.push(Buffer.from(data, "base64"))
+  for (const raw of String(sse).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n")) {
+    const line = raw
+    const ev = /^event:\s?(.*)$/.exec(line)
+    const da = /^data:\s?(.*)$/.exec(line)
+    if (ev) type = ev[1].trim()
+    else if (da) data += (data ? "\n" : "") + da[1]
+    else if (line === "") flush()
+  }
+  flush()
+  if (failed) return { error: failed }
   return { pcm: Buffer.concat(pieces) }
 }
 
@@ -6613,6 +6807,7 @@ function resampled(pcm, from, to) {
 
 // wavOf is 16-bit mono PCM at rate in a WAV file
 function wavOf(pcm, rate) {
+  if (pcm.length % 2) pcm = Buffer.concat([pcm, Buffer.from([0])])
   const h = Buffer.alloc(44)
   h.write("RIFF", 0)
   h.writeUInt32LE(36 + pcm.length, 4)
@@ -6635,6 +6830,8 @@ function wavOf(pcm, rate) {
 // one container the plugin can write without an encoder (mp3, opus, aac
 // and flac are answered WAV, its Content-Type saying so).
 function speechAnswer(pcm, format) {
+  if (format !== "pcm" && format !== "wav") return speechFailure(400, `response_format must be wav or pcm; this provider cannot encode ${format}`)
+  if (!pcm.length) return speechFailure(502, "WorkBuddy's TTS returned no audio", "api_error")
   if (format === "pcm") return new Response(resampled(pcm, SPOKEN_RATE, OPENAI_PCM_RATE), { status: 200, headers: { "content-type": "audio/pcm" } })
   return new Response(wavOf(pcm, SPOKEN_RATE), { status: 200, headers: { "content-type": "audio/wav" } })
 }
@@ -6642,7 +6839,7 @@ function speechAnswer(pcm, format) {
 // refusedSpeech is a refusal of WorkBuddy's own ({code, msg}, or a body of
 // text) with its status
 async function refusedSpeech(res, what) {
-  const raw = await res.text().catch(() => "")
+  const raw = await readBody(res, 64 * 1024).catch(() => "")
   let said = raw.trim().slice(0, 300)
   try {
     const j = JSON.parse(raw)
@@ -6688,7 +6885,7 @@ function partType(body, name) {
   for (const chunk of text.split(/\r?\n\r?\n/)) {
     // the part's own headers: what follows its boundary line
     const head = chunk.slice(chunk.lastIndexOf("\n--") + 1)
-    if (!new RegExp(`content-disposition:[^\\r\\n]*\\bname="${name}"`, "i").test(head)) continue
+    if (!new RegExp(`content-disposition:[^\\r\\n]*\\bname=(?:"${name}"|${name})(?=[;\\s]|$)`, "i").test(head)) continue
     return head.match(/content-type:\s*([^\r\n;]+)/i)?.[1]?.trim() ?? ""
   }
   return ""
@@ -6696,7 +6893,7 @@ function partType(body, name) {
 
 // heardAnswer is WorkBuddy's {code, msg, text} as OpenAI answers the format
 async function heardAnswer(res, format) {
-  const raw = await res.text().catch(() => "")
+  const raw = await readBody(res, 1 << 20).catch(() => "")
   let j
   try {
     j = JSON.parse(raw)
@@ -6705,7 +6902,8 @@ async function heardAnswer(res, format) {
     if (!res.ok) return speechFailure(res.status, `WorkBuddy refused the transcription (HTTP ${res.status})${raw.trim() ? ": " + raw.trim().slice(0, 300) : ""}`, res.status >= 500 ? "api_error" : "invalid_request_error")
     return speechFailure(502, "WorkBuddy's speech recognition answered something that isn't JSON", "api_error")
   }
-  if ((j.code && j.code !== 0) || !res.ok) {
+  const code = typeof j.code === "number" ? j.code : (typeof j.code === "string" && j.code.trim() ? Number(j.code) : 0)
+  if ((code && code !== 0) || !res.ok) {
     const status = res.ok ? 502 : res.status
     return speechFailure(status, `WorkBuddy couldn't transcribe it: ${j.msg || "recognition failed"}${j.code ? ` (code ${j.code})` : ""}`, status >= 500 ? "api_error" : "invalid_request_error")
   }
@@ -6737,6 +6935,8 @@ function makePlugin(site) {
     const outbound = typeof redteamFetch === "function" ? redteamFetch : globalThis.fetch
     const outFetch = (input, init) => outbound(input, init)
     const recovered = authRecoverJournal(site, client)
+    authGc()
+    authWarnMode()
     const getAuthRecovered = async (getAuth) => {
       const auth = await getAuth()
       await recovered
@@ -6769,9 +6969,10 @@ function makePlugin(site) {
         if (lists.size > 64) lists.delete(lists.keys().next().value)
         return list
       } catch (e) {
-        lists.set(k, { at: Date.now(), failed: true, good: was?.good ?? was?.list, error: e })
+        const good = was?.good ?? was?.list
+        lists.set(k, { at: Date.now(), failed: true, list: good, good, error: e })
         if (lists.size > 64) lists.delete(lists.keys().next().value)
-        if (was?.good ?? was?.list) return was.good ?? was.list
+        if (good) return good
         throw e
       } finally {
         listFlights.delete(k)
@@ -6789,6 +6990,8 @@ function makePlugin(site) {
   const effortList = async (a) => {
     if (a.source === "key" && !remoteConfig(a.key)) return null
     const k = listKey(a)
+    const missed = unlisted.get(k)
+    if (missed && Date.now() - missed < PRICE_TTL) return null
     try {
       return await listed(a)
     } catch {
@@ -6821,24 +7024,34 @@ function makePlugin(site) {
     if (!ok) return { error: value?.message ?? String(value), signIn: "kept" }
     return value
   }
-  const usageUncached = async (auth) => {
+  const appendFreeWindows = async (windows, a, known) => {
+    const account = a.accountId || a.user || a.uid || ""
+    const wins = site.ai ? [FREE_WINDOW_AI].filter((w) => aiWindowApplies(known, w)) : cnWindows(cnEstimate())
+    for (const win of wins) {
+      const rows = await freeWindowRows(account, Date.now(), process.cwd(), process.env, homedir(), win)
+      const w = win.routed ? routedWindowOf(rows, account, Date.now(), win) : rows && freeWindowOf(rows, account, Date.now(), win)
+      if (w) windows.push(w)
+    }
+  }
+  const usageUncached = async (auth, injectedFetch) => {
+    const io = injectedFetch ?? outFetch
     if (auth?.type === "api") return { error: `credits unknown with an API key (WorkBuddy's own client reads none with one); see ${site.keys.replace(/\/profile\/keys$/, "")}`, signIn: "kept" }
     if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { error: "not signed in", signIn: "kept" }
     try {
-      let a = await current(site, client, auth)
+      let a = await current(site, client, auth, io)
       const SUMMARY = "/billing/meter/get-user-resource-summary"
       let said = "kept"
       let sum
       try {
-        sum = await meter(outFetch, site, a, SUMMARY)
+        sum = await meter(io, site, a, SUMMARY)
       } catch (e) {
         if (e instanceof Response) throw e
         if (e?.status !== 401) throw e
-        const r = await reissued(site, client, getAuth, a, auth.access)
+        const r = await reissued(site, client, getAuth, a, auth.access, io)
         if (!r.a) return { error: refusedText(site, a, r.why), signIn: gone(a, r, e.invalidToken) ? "expired" : "kept" }
         a = r.a
         try {
-          sum = await meter(outFetch, site, a, SUMMARY)
+          sum = await meter(io, site, a, SUMMARY)
         } catch (e) {
           if (e?.status !== 401) throw e
           const why = "it refused the token renewed for it too"
@@ -6847,21 +7060,25 @@ function makePlugin(site) {
         said = "renewed"
       }
       const out = usageOf(sum, auth.plan, site)
+      let knownList
+      try { knownList = await listed(a) } catch { knownList = null }
       if (!out.windows.length) {
         let ent = null
         try {
-          ent = enterpriseUsageOf(await meter(outFetch, site, a, "/billing/meter/get-enterprise-user-usage"))
+          ent = enterpriseUsageOf(await meter(io, site, a, "/billing/meter/get-enterprise-user-usage"))
         } catch {}
         if (ent) {
-          await spareFree(outFetch, site, a, [ent])
-          return { plan: auth.plan || "Enterprise", windows: [ent], signIn: said }
+          const known = await spareFree(io, site, a, [ent], knownList)
+          const windows = [ent]
+          await appendFreeWindows(windows, a, known)
+          return { plan: auth.plan || "Enterprise", windows, signIn: said }
         }
       }
       const credits = out.windows.find((w) => w.name === "Credits")
       const extra = out.windows.find((w) => w.name === "Extra credits")
       if (credits) {
         try {
-          const packages = await packagesOf(outFetch, site, a)
+          const packages = await packagesOf(io, site, a)
           Object.assign(credits, cycleOf(sum, packages) ?? {})
           const ofPlan = planCodes(sum, site)
           if (extra) {
@@ -6882,16 +7099,8 @@ function makePlugin(site) {
           }
         } catch {}
       }
-      const known = await spareFree(outFetch, site, a, out.windows)
-      {
-        const account = a.accountId || a.user || a.uid || ""
-        const wins = site.ai ? [FREE_WINDOW_AI].filter((w) => aiWindowApplies(known, w)) : cnWindows(cnEstimate())
-        for (const win of wins) {
-          const rows = await freeWindowRows(account, Date.now(), process.cwd(), process.env, homedir(), win)
-          const w = win.routed ? routedWindowOf(rows, account, Date.now(), win) : rows && freeWindowOf(rows, account, Date.now(), win)
-          if (w) out.windows.push(w)
-        }
-      }
+      const known = await spareFree(io, site, a, out.windows, knownList)
+      await appendFreeWindows(out.windows, a, known)
       return { ...out, signIn: said }
     } catch (e) {
       throw e
@@ -6939,9 +7148,12 @@ function makePlugin(site) {
     const mark = (r) => (ours.add(r), r)
     const ask = async (path, headers, b) => {
       try {
-        return await outbound(endpointOf(site, a) + path, { method: "POST", headers, body: b, signal: init?.signal })
+        const timeout = AbortSignal.timeout(30_000)
+        const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout
+        return await outbound(endpointOf(site, a) + path, { method: "POST", headers, body: b, signal })
       } catch (e) {
         if (init?.signal?.aborted) throw e
+        if (e?.name === "AbortError" || e?.name === "TimeoutError") return mark(speechFailure(504, `${site.name}'s ${what} request timed out`, "api_error"))
         return mark(speechFailure(502, `${site.name} didn't answer the ${what} request: ${e?.message ?? e}`, "api_error"))
       }
     }
@@ -6950,7 +7162,7 @@ function makePlugin(site) {
       if (res.status !== 401 || !invalidToken(res)) return res
       await res.body?.cancel().catch(() => {})
       if (a.source === "key") return mark(keyRefused(site, true))
-      const r = await reissued(site, client, getAuth, a, stored?.access)
+      const r = await reissued(site, client, getAuth, a, stored?.access, outFetch)
       if (!r.a) return mark(signedOut(site, a, r.why, gone(a, r, true)))
       a = r.a
       const again = await send()
@@ -6966,8 +7178,9 @@ function makePlugin(site) {
         const res = await signed(() => ask("/agenttool/v1/tts", speechHeaders(a, true), JSON.stringify({ text })))
         if (ours.has(res)) return res
         if (!res.ok) return refusedSpeech(res, what)
-        const got = spokenPcm(await res.text())
+        const got = spokenPcm(await readBody(res, 8 << 20))
         if (got.error) return speechFailure(502, `${site.name} couldn't read it aloud: ${got.error}`, "api_error")
+        if (!got.pcm?.length) return speechFailure(502, `${site.name}'s TTS returned no audio`, "api_error")
         pcm.push(got.pcm)
       }
       return speechAnswer(Buffer.concat(pcm), asked.format)
@@ -6986,7 +7199,7 @@ function makePlugin(site) {
       p.name ??= site.name
       p.npm ??= NPM
       p.api ??= api(site)
-      p.models = shown({ ...configModels(site), ...speechConfig(site), ...(p.models ?? {}) })
+      p.models = shown({ ...configModels(site), ...(freeOnly() ? {} : speechConfig(site)), ...(p.models ?? {}) })
     },
     // the conversation's id, which the chats below carry to WorkBuddy:
     // magpie's (or OpenCode's) session for this request, when it names one
@@ -7020,7 +7233,7 @@ function makePlugin(site) {
         if (auth?.type !== "oauth" || !(auth.access || auth.source)) return shown(provider.models)
         let ms
         try {
-          const a = await current(site, client, auth)
+          const a = await current(site, client, auth, outFetch)
           ms = await listed(a)
         } catch (e) {
           // with the switch on, a list without prices would offer models
@@ -7054,7 +7267,7 @@ function makePlugin(site) {
       rotating: true,
       refresh: async (auth) => {
         await authRecoverJournal(site, client)
-        return refreshed(site, auth)
+        return refreshed(site, auth, outFetch)
       },
       // the account's daily check-in: magpie can run it once a day per
       // account, when its WorkBuddy check-in switch is on; the button in
@@ -7071,7 +7284,7 @@ function makePlugin(site) {
           // an API key reads no credits (see usage), so it has no day to claim
           if (auth?.type === "api") return { outcome: "ineligible", message: "check-in needs a signed-in account, not an API key" }
           if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { outcome: "failed", message: "not signed in" }
-          const a = await current(site, client, auth)
+          const a = await current(site, client, auth, outFetch)
           return await checkinOf(outFetch, site, a, { waits: [2000, 4000] })
         },
       }),
@@ -7119,10 +7332,11 @@ function makePlugin(site) {
           baseURL: "",
           apiKey: "",
           async fetch(input, init) {
+            try {
             const stored = await getAuthRecovered(getAuth)
             const keyed = stored?.type === "api" ? keyAccount(stored) : null
             if (stored?.type !== "oauth" && !keyed) throw new Error(`${site.name} isn't signed in`)
-            let a = keyed ?? (await current(site, client, stored))
+            let a = keyed ?? (await current(site, client, stored, outFetch))
             const req = input instanceof Request ? input : null
             const route = speechRoute(req ? req.url : input)
             if (route) return spoken(route, a, stored, getAuth, req, init)
@@ -7158,11 +7372,14 @@ function makePlugin(site) {
             if (freeOnly()) {
               const model = (chat ?? chatOf(typeof body === "string" ? body : bodyString(body)))?.model
               let list
+              const key = listKey(a)
+              const cached = lists.get(key)
               try {
-                list = await listed(a)
+                list = !cached || cached.failed || Date.now() - cached.at >= PRICE_TTL ? await listed(a, true) : await listed(a)
               } catch (e) {
                 return notFree(site, model, e?.message ?? String(e))
               }
+              if (lists.get(key)?.failed) return notFree(site, model, "its live price list is unavailable")
               if (!list.some((m) => m.id === model && m.free)) return notFree(site, model)
             }
             // a chat that names no effort is asked at the model's default,
@@ -7175,6 +7392,7 @@ function makePlugin(site) {
             // sends them; the reply's own are kept for the next (extraTap)
             const extraConv = completion && chat ? extraConversation(chat, session) : ""
             const signedWith = extraConv ? extraFieldsOn(chat, extraScope(site, a, chat.model, extraConv)) : 0
+            const extraTouched = chat?.[EXTRA_TOUCHED]
             if (signedWith) changed = true
             chatHeaders(site, headers, chat?.model)
             let who = scopeOf(a)
@@ -7197,7 +7415,7 @@ function makePlugin(site) {
               // sent as another account (reattend), the chat's conversation
               // id is that account's, and so is its growth event's
               const conv = headers.get("X-Conversation-ID") ?? ""
-              if (grownFor && conv && conv !== grownFor) b = regrown(site, b, grownFor, conv) ?? b
+              if (grownFor && conv && conv !== grownFor) b = regrown(site, b, grownFor, conv, chatBefore) ?? b
               // a chat goes gzipped, as WorkBuddy's client sends it
               // (gzipped); its size on the wire is what unanswered weighs
               const z = gzipped(completion, b)
@@ -7245,7 +7463,7 @@ function makePlugin(site) {
               }
               if (!resendable(b)) return res
               await res.body?.cancel().catch(() => {})
-              const r = await reissued(site, client, getAuth, a, stored.access)
+              const r = await reissued(site, client, getAuth, a, stored.access, outFetch)
               if (!r.a) return out(r.why, gone(a, r, invalidToken(res)), res)
               renewed = true
               a = r.a
@@ -7279,6 +7497,7 @@ function makePlugin(site) {
             // a chat that offered tools may be waiting on a call DeepSeek's
             // closing tags are all that is left of (undsml)
             const offered = completion && offersTools(chat)
+            const chatBefore = chat
             chat = null
             let res = await send(body)
             // a signature WorkBuddy's own signing didn't make — a session
@@ -7303,7 +7522,7 @@ function makePlugin(site) {
               // it made for another conversation reads the same way on
               // Messages, BAD_SIGNATURE) goes no more: the chat is sent
               // again without what extraFieldsOn set
-              const unsigned = signedWith && BAD_SIGNATURE.test(text) ? withoutExtraFields(typeof body === "string" ? body : bodyString(body)) : null
+              const unsigned = signedWith && BAD_SIGNATURE.test(text) ? withoutExtraFields(typeof body === "string" ? body : bodyString(body), extraTouched) : null
               if (unsigned) {
                 body = unsigned
                 res = await send(shaped(body))
@@ -7373,13 +7592,16 @@ function makePlugin(site) {
             const conv = headers.get("X-Conversation-ID") ?? ""
             const t = step && conv ? { ...step, conv, turn: headers.get("X-Conversation-Request-ID") ?? "", message: headers.get("X-Conversation-Message-ID") ?? "" } : null
             return kept(t ? reporting(outFetch, site, a, t, told) : told, renewed ? "renewed" : "kept")
+            } catch (e) {
+              return fetchFailed(site, e)
+            }
           },
         }
       },
       // the account's credits, as magpie's built-in showed them; each
       // read keeps the sign-in (signIn), as the built-in's neither marked
       // an account lapsed nor cleared it, but for a 401 (gone, below)
-      async usage(getAuth) {
+      async usage(getAuth, { fetch: outFetch } = {}) {
         const auth = await getAuthRecovered(getAuth)
         const k = usageKey(auth)
         const hit = usageCache.get(k)
@@ -7390,7 +7612,7 @@ function makePlugin(site) {
           let value
           let ok = true
           try {
-            value = await usageUncached(auth)
+            value = await usageUncached(auth, outFetch)
           } catch (e) {
             ok = false
             const failed = usageFailed(e)
@@ -7407,7 +7629,7 @@ function makePlugin(site) {
       // magpie's "Import accounts from a file…" (OpenCode ignores these)
       importFrom: importFrom(site).en,
       importFroms: importFrom(site).froms,
-      import: (texts) => importSignIns(site, Array.isArray(texts) ? texts : [texts], client),
+      import: (texts, { fetch: outFetch } = {}) => importSignIns(site, Array.isArray(texts) ? texts : [texts], client, outFetch),
       methods: [
         {
           type: "oauth",
@@ -7673,4 +7895,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { withAuthLock, authLockPath, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX }
+export const _internal = { withAuthLock, authLockPath, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, readBody, fetchFailed, windowModel, resetOf, discountOf, running, kindsOf, creditWindow, hasCall, partType, isCompletion, namesEffort, effortsOf, authGc, authSidecar, authJournal, authReadSidecar, EXTRA_TOUCHED, EXTRA_CHARS, refreshDigest, refreshed, saveRenewed }

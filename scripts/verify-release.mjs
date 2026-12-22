@@ -2,12 +2,12 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { execFileSync } from "node:child_process"
 
+const git = (args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 const root = process.argv[2] ? resolve(process.argv[2]) : process.cwd()
-const tag = process.argv[3] || `v${JSON.parse(readFileSync(resolve(process.argv[2] || process.cwd(), "package.json"), "utf8")).version}`
+const tag = process.argv[3] || `v${JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")).version}`
 const expectedCommit = process.argv[4] || git(["rev-parse", "HEAD"])
 const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"))
 const readme = readFileSync(resolve(root, "README.md"), "utf8")
-const git = (args) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
 const fail = []
 const check = (name, fn) => {
   try {
@@ -36,4 +36,3 @@ if (fail.length) {
   process.exit(1)
 }
 console.log("\nRelease gate passed (behavior tests and version pin are reproducible)")
-

@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
-$dst = "C:\Users\c\magpie-config-backups"
+$dst = Join-Path $env:USERPROFILE "magpie-config-backups"
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
 $cfg = "$env:USERPROFILE\.config\magpie"
 foreach ($f in @('plugin-auth.json','providers.json','plugins.json','limit-notices.json')) {

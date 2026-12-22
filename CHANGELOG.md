@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 0.1.3
+
+- Config/meta reads now use a 4 MiB bounded reader; oversized or unparseable `/v3/config` throws instead of poisoning the catalog cache with an empty list.
+- Fixed negative catalog cache, price TTL (60s), fail-closed discount/promotion parsing, and strict quota used/remain semantics.
+- Fixed cross-process renewal lock fallback self-deadlock, host-injected fetch propagation across auth/login/import paths, sidecar expiration/GC, and journal cleanup.
+- Added a top-level loader error boundary (499/502/504) and fixed CRLF SSE tool-name rewriting, non-stream/EOF `content_filter` handling, DSML delta/call guards, and `extra_fields` signature restoration.
+- Fixed ledger window math (exact model matching, strict reset edges, key normalization, short reads, prune edge divergence, failed routing-trace caching), model/effort/speech edge cases, and `hide_dsh` overreach.
+- Repaired `verify-release.mjs`, `check.mjs`, `lib/perf-state.mjs`, packaging and backup scripts; replaced vacuous tests with executable regression coverage.
+
 ## 0.1.2
 
 - Unified all upstream helpers on host-injected fetch and added bounded response reads.

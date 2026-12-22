@@ -6,21 +6,23 @@ the provider ids.
 
 ## Error response contract
 
-Every error surfaced by a provider, tool, or test fixture uses one shape:
+Errors are returned as HTTP responses with OpenAI-shaped JSON bodies and
+`X-Magpie-Sign-In` headers. The HTTP status, `error.type`, `error.message`,
+and `error.code` are all meaningful; host routing relies on the status and
+header rather than on a synthetic `WB_*` string.
 
 | Field | Contract |
 |---|---|
-| `code` | Stable machine-readable string. Preserve WorkBuddy's numeric code as `WB_<number>`; use `WB_RESET`, `WB_TIMEOUT`, `WB_CANCELLED`, `WB_RATE_LIMITED`, `WB_AUTH_EXPIRED`, or `WB_STREAM_*` for transport/stream reasons. A mapped error has exactly one canonical code. |
-| `meaning` | One fact sentence: what happened, including the verified status, WorkBuddy code, or stream condition. Do not include tokens, full URLs with queries, phone numbers, emails, uids, or raw upstream HTML. |
-| `action` | One recommended next step, phrased for the user or calling agent. Use "sign in again", "submit feedback in WorkBuddy", "wait until retryAfter", "change provider/model", or "collect diagnosticId"; do not invent an upstream capability. |
-| `retryable` | `false`, `true`, or `"conditional"`. `true` means the host may retry unchanged; `"conditional"` means only after the stated action and inside the stated limit. |
-| `retryAfter` | ISO-8601 timestamp when a server supplied a usable time; otherwise `null`. For a 429 it is derived from `Retry-After` (seconds or HTTP-date). It is `null` for non-waiting failures. |
-| `requestId` | WorkBuddy's `requestId` when present, or the host request/job correlation id. It is diagnostic only and is never used as an account identity. |
+| HTTP status | Original upstream status where safe; 499 cancellation, 502 upstream reset/DSML cut, 504 timeout. 429 and 5xx are never converted to 200. |
+| `error.message` | One actionable sentence, including WorkBuddy's verified status/code or stream condition, without tokens, full URLs with queries, phone numbers, emails, uids, or raw upstream HTML. |
+| `error.type` | OpenAI-compatible category: `authentication_error`, `permission_error`, `invalid_request_error`, `insufficient_quota`, or `api_error`. |
+| `error.code` | WorkBuddy's numeric code when present (e.g. `11140`, `14018`, `11166`), HTTP status for transport errors, or a stable string for local gates (`free_only_unknown`, `model_not_found`). |
+| `error.request_id` | WorkBuddy's `requestId` when present; diagnostic only, never an account identity. |
+| `Retry-After` | Preserved verbatim from upstream 429 responses; never dropped by error normalization. |
+| `X-Magpie-Sign-In` | `kept` for model/transient errors and refused sign-ins whose refresh token is still valid; `expired` only on a definite terminal auth refusal. |
 
-The HTTP status, provider reason, and `code` must remain distinguishable;
-`code` is not a substitute for the status. Error bodies must not expose
-secrets or raw upstream bodies. When a sensitive value must be referenced,
-use a redacted or short-hashed form.
+Error bodies must not expose secrets or raw upstream bodies. When a sensitive
+value must be referenced, use a redacted or short-hashed form.
 
 ## Hard rules
 
@@ -72,20 +74,20 @@ use a redacted or short-hashed form.
 
 ## Canonical code map
 
-| Trigger | `code` | `retryable` | `retryAfter` | User action |
-|---|---|---|---|---|
-| 11128 identity refusal | `WB_11128` | `"conditional"` | `null` | Change client/prompt after the two soft retries; no re-login. |
-| 11140 restriction | `WB_11140` | `false` | `null` | Submit feedback in WorkBuddy. |
-| 11153 conversation order | `WB_11153` | `"conditional"` | `null` | Retry once with the empty assistant separator. |
-| 11159 thinking signature | `WB_11159` | `"conditional"` | `null` | Retry once after dropping the signature. |
-| 11166 offline model | `WB_11166` | `"conditional"` | `null` | Switch to the replacement model. |
-| 12153 / `invalid_grant` / terminal 550 | `WB_AUTH_EXPIRED` | `false` | `null` | Sign in again. |
-| Other terminal 401 | `WB_AUTH_EXPIRED` | `false` | `null` | Sign in again; keep `signIn` until WorkBuddy confirms expiry. |
-| 429 | `WB_RATE_LIMITED` | `true` | server value | Wait until `retryAfter`; do not busy-retry. |
-| Timeout | `WB_TIMEOUT` | `false` | `null` | Check network/proxy; billing POSTs are not replayed. |
-| Cancellation | `WB_CANCELLED` | `false` | `null` | Reissue intentionally. |
-| 2 MiB reset / upstream reset / DSML residue | `WB_RESET` / `WB_STREAM_DSML` | `false` | `null` | Retry via provider group or change prompt/model. |
-| `content_filter` refusal-only stream | `WB_STREAM_CONTENT_FILTER` | `"conditional"` | `null` | Fail over; do not present as an answer. |
+| Trigger | HTTP / `error.code` | `Retry-After` | User action |
+|---|---|---|---|
+| 11128 identity refusal | 400 / `11128` | none | Change client/prompt after the two soft retries; no re-login. |
+| 11140 restriction | 403 / `11140` | none | Submit feedback in WorkBuddy. |
+| 11153 conversation order | 400 / `11153` | none | Retry once with the empty assistant separator. |
+| 11159 thinking signature | 400 / `11159` | none | Retry once after dropping the signature. |
+| 11166 offline model | 400 / `11166` | none | Switch to the replacement model. |
+| 12153 / `invalid_grant` / terminal 550 | 401 / `401` + `X-Magpie-Sign-In: expired` | none | Sign in again. |
+| Other terminal 401 | 401 / `401` + `X-Magpie-Sign-In: kept` | none | Sign in again; keep `signIn` until WorkBuddy confirms expiry. |
+| 429 | 429 / `429` | upstream value | Wait until `Retry-After`; do not busy-retry. |
+| Timeout | 504 / `504` | none | Check network/proxy; billing POSTs are not replayed. |
+| Cancellation | 499 / `499` | none | Reissue intentionally. |
+| 2 MiB reset / upstream reset / DSML residue | 502 / `502` | none | Retry via provider group or change prompt/model. |
+| `content_filter` refusal-only stream | 200 stream emptied or 502 | none | Fail over; do not present as an answer. |
 
 ## Red-team mode: what is implemented
 

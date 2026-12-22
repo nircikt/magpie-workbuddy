@@ -1,7 +1,11 @@
 {
   "name": "@nircikt/magpie-workbuddy",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Hardened fork of the WorkBuddy provider plugin for magpie: CN workbuddy and global workbuddy-ai, tool surface unchanged.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nircikt/magpie-workbuddy.git"
+  },
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",
@@ -14,6 +18,7 @@
     "README.md",
     "CHANGELOG.md",
     "ERROR-CODES.md",
+    "lib/",
     "scripts/",
     "tests/"
   ],
