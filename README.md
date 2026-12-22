@@ -5,15 +5,15 @@ Hardened fork of the WorkBuddy provider plugin for magpie. Provider ids are unch
 Install (authoritative spec):
 
 ```powershell
-magpie plugin rm github:nircikt/magpie-workbuddy#v0.1.2
-magpie plugin add github:nircikt/magpie-workbuddy#v0.1.3
+magpie plugin rm github:nircikt/magpie-workbuddy#v0.1.3
+magpie plugin add github:nircikt/magpie-workbuddy#v0.1.4
 magpie provider on workbuddy
 magpie provider on workbuddy-ai
 ```
 
 Back up `plugin-auth.json`, `providers.json`, `plugins.json`, `limit-notices.json` before switching. Verify with `magpie plugin list`, `magpie providers`, `magpie provider test workbuddy`, `magpie provider test workbuddy-ai`, `magpie models`. Model counts are account/config dependent (CN typically 21, global 32).
 
-Development: `node scripts/check.mjs && node --test tests/*.test.mjs`. Release gate: `node scripts/verify-release.mjs . v0.1.3`.
+Development: `node scripts/check.mjs && node --test tests/*.test.mjs`. Release gate: `node scripts/verify-release.mjs . v0.1.4`.
 
 Provider options:
 - `free_only` (Free models only): lists and sends only models whose live price is 0; when the price list is unavailable, the request is refused with 503 and never sent.

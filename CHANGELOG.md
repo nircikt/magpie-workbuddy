@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.1.4
+
+- Fixed the false Windows warning `workbuddy-auth is not owner-only on this filesystem; restrict it with OS ACLs`. Windows has no POSIX owner/group/other mode bits; `statSync().mode` is synthesized from file attributes (ordinary files read as `0666`) regardless of the NTFS ACL. `authWarnMode` now runs the mode-bit check only on POSIX, where those bits are meaningful; Windows relies on the auth directory's owner-only NTFS ACL.
+- Added an `authWarnMode(dir)` seam and a cross-platform regression test: a sidecar-shaped file in a temporary directory must not warn on Windows, while POSIX still warns when group/other bits are exposed.
+
 ## 0.1.3
 
 - Config/meta reads now use a 4 MiB bounded reader; oversized or unparseable `/v3/config` throws instead of poisoning the catalog cache with an empty list.
