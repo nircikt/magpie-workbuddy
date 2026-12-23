@@ -18,7 +18,7 @@ header rather than on a synthetic `WB_*` string.
 | `error.type` | OpenAI-compatible category: `authentication_error`, `permission_error`, `invalid_request_error`, `insufficient_quota`, or `api_error`. |
 | `error.code` | WorkBuddy's numeric code when present (e.g. `11140`, `14018`, `11166`), HTTP status for transport errors, or a stable string for local gates (`free_only_unknown`, `model_not_found`). |
 | `error.request_id` | WorkBuddy's `requestId` when present; diagnostic only, never an account identity. |
-| `Retry-After` | Preserved verbatim from upstream 429 responses; never dropped by error normalization. |
+| `Retry-After` | Upstream value preserved; when upstream's 6004 body names a numeric `resetAt` and sends no header, the plugin sets it to `ceil(resetAt - now)` (never below 1), and also sets `X-WorkBuddy-Reset-At`. |
 | `X-Magpie-Sign-In` | `kept` for model/transient errors and refused sign-ins whose refresh token is still valid; `expired` only on a definite terminal auth refusal. |
 
 Error bodies must not expose secrets or raw upstream bodies. When a sensitive
@@ -35,8 +35,7 @@ value must be referenced, use a redacted or short-hashed form.
   `kept`; desktop sign-ins are never marked expired.
 - Cancelled requests keep 499; timeouts keep 504; upstream resets become 502.
   Billing POSTs are never auto-retried after timeout or cancellation.
-  Every 429 carries `Retry-After`; the normalized error exposes it as
-  `retryAfter`.
+  Every 429 carries `Retry-After` (see the table above; a 6004 whose body names `resetAt` gets one computed from it); the normalized error exposes it as `retryAfter`.
 - A chat/usage 401 is re-signed at most once and re-sent at most once. Before
   spending the refresh token, a token saved by another process is reused;
   a second 401, or no usable new token, ends as a terminal 401/expired
@@ -83,7 +82,7 @@ value must be referenced, use a redacted or short-hashed form.
 | 11166 offline model | 400 / `11166` | none | Switch to the replacement model. |
 | 12153 / `invalid_grant` / terminal 550 | 401 / `401` + `X-Magpie-Sign-In: expired` | none | Sign in again. |
 | Other terminal 401 | 401 / `401` + `X-Magpie-Sign-In: kept` | none | Sign in again; keep `signIn` until WorkBuddy confirms expiry. |
-| 429 | 429 / `429` | upstream value | Wait until `Retry-After`; do not busy-retry. |
+| 6004/6003 free-window refusal | 429 / `6004` (or config `code`) | computed from `resetAt` | Model is rate-limited until that reset, not the whole account. With `paid_fallback` on (default) the plugin switches once to the config's `paidId` and spends credits instead; off, wait until `Retry-After` and switch models, never busy-retry. |
 | Timeout | 504 / `504` | none | Check network/proxy; billing POSTs are not replayed. |
 | Cancellation | 499 / `499` | none | Reissue intentionally. |
 | 2 MiB reset / upstream reset / DSML residue | 502 / `502` | none | Retry via provider group or change prompt/model. |
@@ -110,3 +109,5 @@ Setting `process.env.REDTEAM=1` alone has no defined runtime behavior in this
 version; no real account is contacted by the existing red-team tests. The
 scenario table above is the contract for future behavior tests, not a claim
 that those scenarios are already exercised.
+
+- 6004/6003 `usage exceeds frequency limit` is a per-account, per-model 24h token window (`in + cache_read + out` counted); it never means the whole account is blocked. With `paid_fallback` on (default), the plugin retries once as the config's `paidId` instead of passing the refusal on.

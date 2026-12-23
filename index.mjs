@@ -4636,15 +4636,23 @@ function cnWindows(estimate) {
 // WorkBuddy AI's window is deepseek-v4.1-flash's while WorkBuddy AI serves
 // that model at x0.00. The card names the model and says its cap is an
 // estimate, as the China build's does (plugins#663): "Free model tokens"
-// read as an allowance for whatever model is free now, and the 1e8 was
+// read as an allowance for whatever model is free now, and the cap was
 // measured on deepseek only (plugins#1567). It is shown only while the
 // account's model list, when there is one, still has deepseek free
 // (aiWindowApplies).
+//
+// The cap is 5e7, not the 1e8 this fork carried from the upstream 0.2.70 it
+// was forked from. Upstream re-measured it after plugins#2877: from 2026-12-15
+// to 12-23 four Free-plan accounts were refused in 26 windows between
+// 48,704,640 and 50,457,810 tokens counted in + cache_read + out, so about
+// 5e7 per account per 24 hours (upstream 0.2.84's number, "an estimate within
+// 3%"). A 1e8 card reads every window as half spent and never warns before the
+// vendor refuses it.
 const FREE_WINDOW_AI = {
   provider: "workbuddy-ai",
   model: "deepseek-v4.1-flash",
   aliases: ["deepseek-v4.1-flash-sg"],
-  cap: 1e8,
+  cap: 5e7,
   name: "deepseek-v4.1-flash tokens (est.)",
   refusedName: "deepseek-v4.1-flash tokens",
   short: "~100M",
@@ -4710,12 +4718,86 @@ function windowReset(text) {
 // resetOf is the vendor reset a row names, whether its words spell it out or
 // a routing trace handed it as the instant itself.
 function resetOf(row) {
+  const body = resetAtOf(row?.err)
+  if (Number.isFinite(body)) return body
   const said = windowReset(row?.err)
   if (Number.isFinite(said)) return said
   const raw = row?.restUntil
   if (typeof raw !== "number" && !(typeof raw === "string" && raw.trim() !== "")) return NaN
   const until = typeof raw === "number" ? raw : (/^\d{10,16}$/.test(raw.trim()) ? Number(raw) : Date.parse(raw))
   return Number.isFinite(until) && until > 0 ? until : NaN
+}
+
+// resetAtOf is the instant a refusal's own body names, in ms, or NaN. Both
+// builds answer a spent window with the same machine-readable field beside
+// the sentence (measured 2026-12-24 on www.workbuddy.ai and
+// copilot.tencent.com):
+//
+//   {"code":6004,"msg":"usage exceeds frequency limit, … reset at 2026-12-24
+//   07:29:07 UTC+8 …","resetAt":1798068547,"extra":{"resetAt":1798068547}}
+//
+// which is the same instant the sentence spells out, said without words or an
+// offset to read, so it is preferred wherever a body is at hand: a body that
+// says nothing (a usage row's message alone, a routing trace) falls back to
+// windowReset's reading of the sentence.
+function resetAtOf(text) {
+  const s = String(text ?? "")
+  if (!s.includes("resetAt")) return NaN
+  let v
+  try {
+    v = JSON.parse(s)
+  } catch {
+    return NaN
+  }
+  if (!v || typeof v !== "object") return NaN
+  for (const raw of [v.resetAt, v.extra?.resetAt, v.data?.resetAt, v.error?.resetAt, v.error?.extra?.resetAt]) {
+    const n = Number(raw)
+    if (!Number.isFinite(n) || n <= 0) continue
+    return n > 1e12 ? n : n * 1000
+  }
+  return NaN
+}
+
+// FREQUENCY is a refusal that says a model's own window is spent, which is
+// what the paid id goes on for: WorkBuddy's 6004 (and 6003, the same
+// "requests are being rate limited" in its own error-code page) with the
+// sentence both builds write. 14003 (a busy model), 6020/6021 (a full queue)
+// and 14018 (credits) are not it: another id would not answer them either.
+const FREQUENCY = /"code"\s*:\s*600[34]|frequency limit|频率限制/
+
+// withModel is a chat body asked as another model id, or null when the body
+// can't be read and written again.
+function withModel(body, model) {
+  if (typeof body !== "string" || typeof model !== "string" || !model) return null
+  try {
+    const b = JSON.parse(body)
+    if (!b || typeof b !== "object" || Array.isArray(b) || typeof b.model !== "string") return null
+    b.model = model
+    return JSON.stringify(b)
+  } catch {
+    return null
+  }
+}
+
+// rateCapLines is the product config's ModelRateLimitCap lines: the free ids
+// WorkBuddy rate limits and the paid id each goes on as, which is what
+// allowPaidSwitch names. Measured 2026-12-24: www.workbuddy.ai's lines are
+// hy4flash-free→hy4flash, deepseek-v4.1-flash→deepseek-v4.1-flash-sg and
+// kimi-k3.2-flash→kimi-k3.2-flash-paid, all allowPaidSwitch: true; the China
+// build's is hy4flash-free→hy4flash alone.
+async function rateCapLines(outFetch, site, a) {
+  const headers = new Headers()
+  sign(site, a, headers)
+  headers.set("User-Agent", cliAgent(site))
+  headers.set("X-Requested-With", "XMLHttpRequest")
+  headers.set("Accept", "application/json")
+  const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + "/v3/config", { headers, signal: AbortSignal.timeout(15000) })
+  const text = await readBody(res)
+  if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)
+  const env = JSON.parse(text)
+  if (env?.code) throw new Error(`${site.name}'s config: ${env.msg} (${env.code})`)
+  const lines = env?.data?.productFeaturesConfig?.ModelRateLimitCap?.lines
+  return Array.isArray(lines) ? lines.filter((l) => l && typeof l === "object") : []
 }
 
 function windowModel(model, win) {
@@ -6992,6 +7074,34 @@ function makePlugin(site) {
   // that failed within PRICE_TTL, so a config that can't be read costs a
   // chat one try a minute, not one each
   const unlisted = new Map()
+
+  // capLines is the account's ModelRateLimitCap lines, read once in ten
+  // minutes and kept when a later read fails: the paid id a spent free
+  // window goes on as (rateCapLines). Only a refusal asks for them.
+  const CAP_TTL = 600_000
+  const caps = new Map()
+  const capLines = async (a) => {
+    const k = listKey(a)
+    const was = caps.get(k)
+    if (was && Date.now() - was.at < CAP_TTL) return was.lines
+    try {
+      const lines = await rateCapLines(outFetch, site, a)
+      caps.set(k, { at: Date.now(), lines })
+      if (caps.size > 64) caps.delete(caps.keys().next().value)
+      return lines
+    } catch {
+      return was?.lines ?? []
+    }
+  }
+  // paidIdOf is the paid id a free model's spent window goes on as, or null
+  // when the config names none for it (an enterprise's own line, a model the
+  // vendor doesn't cap).
+  const paidIdOf = async (a, model) => {
+    const bare = String(model ?? "").split("@")[0]
+    if (!bare) return null
+    const hit = (await capLines(a)).find((l) => l.allowPaidSwitch === true && l.freeId === bare)
+    return typeof hit?.paidId === "string" && hit.paidId ? hit.paidId : null
+  }
   const effortList = async (a) => {
     if (a.source === "key" && !remoteConfig(a.key)) return null
     const k = listKey(a)
@@ -7035,10 +7145,38 @@ function makePlugin(site) {
     for (const win of wins) {
       const rows = await freeWindowRows(account, Date.now(), process.cwd(), process.env, homedir(), win)
       const w = win.routed ? routedWindowOf(rows, account, Date.now(), win) : rows && freeWindowOf(rows, account, Date.now(), win)
-      if (w) windows.push(w)
+      if (!w) continue
+      // A refusal's card is what stops the model. With the paid fallback on,
+      // the plugin answers that refusal itself by going on as the paid id, so
+      // the window is drawn beside the account — its reset and the id it goes
+      // on as in the words — and never holds the model: routing must reach it
+      // for the fallback to happen. With the fallback off it stays the card
+      // that rests the model until the reset the vendor named, as before.
+      if (w.refused && paidFallback()) {
+        const paid = await paidIdOf(a, win.model)
+        if (paid) {
+          const reset = w.resetsAt ? new Date(w.resetsAt).toISOString() : ""
+          windows.push({
+            name: w.name,
+            display: `${paid} from ${reset ? reset.slice(11, 19) : "now"}`,
+            resetsAt: w.resetsAt,
+            models: w.models,
+            aside: true,
+            paid: true,
+            paidId: paid,
+          })
+          continue
+        }
+      }
+      windows.push(w)
     }
   }
-  const usageUncached = async (auth, injectedFetch) => {
+  // getAuth is the hook's own: a meter 401 renews the sign-in through
+  // reissued(), which asks getAuth for a token another process may already
+  // have saved. Reading a bare `getAuth` from this closure threw ReferenceError
+  // on exactly that path and returned "getAuth is not defined" instead of
+  // renewing (found live 2026-12-24).
+  const usageUncached = async (auth, injectedFetch, getAuth = async () => auth) => {
     const io = injectedFetch ?? outFetch
     if (auth?.type === "api") return { error: `credits unknown with an API key (WorkBuddy's own client reads none with one); see ${site.keys.replace(/\/profile\/keys$/, "")}`, signIn: "kept" }
     if (auth?.type !== "oauth" || !(auth.access || auth.source)) return { error: "not signed in", signIn: "kept" }
@@ -7112,6 +7250,12 @@ function makePlugin(site) {
     }
   }
   const freeOnly = () => magpie?.option?.(site.id, FREE_ONLY) === true
+  // PAID_FALLBACK is the switch that keeps a chat going when a free model's
+  // own window is spent: the same request is sent once as the paid id the
+  // config names for it, which the account's credits pay for. It is off with
+  // "Free models only", which exists to spend no credits.
+  const PAID_FALLBACK = "paid_fallback"
+  const paidFallback = () => !freeOnly() && magpie?.option?.(site.id, PAID_FALLBACK) !== false
   // the China build's switch, off unless the user turns it on; the AI
   // build declares none (its window is counted already)
   const cnEstimate = () => !site.ai && magpie?.option?.(site.id, CN_ESTIMATE) === true
@@ -7326,6 +7470,19 @@ function makePlugin(site) {
         // the China build's deepseek-v4.1-flash window counted from this
         // machine's ledger and routed on (CN_ESTIMATE, plugins#1806)
         ...(site.ai ? [] : [cnEstimateOption()]),
+        {
+          key: PAID_FALLBACK,
+          label: "Go on as the paid model when a free one is rate limited",
+          description: `When ${site.name} refuses a free model because its own daily window is spent (429), the same request is sent once more as the paid id its config names for that model, which the account's credits pay for. Off: the 429 goes to the client as it came. "Free models only" turns it off as well.`,
+          default: true,
+          labels: { zh: "免费模型被限流时改用付费模型继续", "zh-TW": "免費模型被限流時改用付費模型繼續", ja: "無料モデルが制限されたら有料モデルで続行", de: "Bei Limit eines kostenlosen Modells mit dem bezahlten fortfahren" },
+          descriptions: {
+            zh: `${site.name} 因免费模型当日额度用尽而拒绝（429）时，同一请求会按它配置里为该模型指定的付费 id 再发一次，消耗账号积分。关闭后 429 原样返回。打开"仅免费模型"时它不生效。`,
+            "zh-TW": `${site.name} 因免費模型當日額度用盡而拒絕（429）時，同一請求會按它設定裡為該模型指定的付費 id 再發一次，消耗帳號積分。關閉後 429 原樣返回。`,
+            ja: `${site.name} が無料モデルの当日枠を使い切ったとして拒否（429）した場合、同じリクエストを設定が指定する有料 id でもう一度送り、アカウントのクレジットを消費します。オフにすると 429 をそのまま返します。`,
+            de: `Wenn ${site.name} ein kostenloses Modell ablehnt, weil dessen Tageskontingent verbraucht ist (429), wird dieselbe Anfrage einmal mit der in der Konfiguration genannten bezahlten ID gesendet, die das Guthaben des Kontos belastet. Aus: die 429 geht unverändert an den Client.`,
+          },
+        },
       ],
       async loader(getAuth) {
         const auth = await getAuthRecovered(getAuth)
@@ -7505,6 +7662,25 @@ function makePlugin(site) {
             const chatBefore = chat
             chat = null
             let res = await send(body)
+            // A free model's own window is spent (6004, "usage exceeds
+            // frequency limit"): WorkBuddy's own product config names the
+            // paid id that goes on for it (ModelRateLimitCap,
+            // allowPaidSwitch), so the same chat is sent once as that id,
+            // which the account's credits pay for. Measured 2026-12-24 on
+            // www.workbuddy.ai with every free window spent on the account:
+            // hy4flash-free 429 → hy4flash 200, kimi-k3.2-flash 429 →
+            // kimi-k3.2-flash-paid 200, deepseek-v4.1-flash 429 →
+            // deepseek-v4.1-flash-sg 200 (the fork's note that -sg shares the
+            // free window no longer holds: it answered while the free id was
+            // refused). One retry only, and only for a refusal that names a
+            // spent window; a busy model or a full queue is not one.
+            if (res.status === 429 && !native && completion && typeof body === "string" && model && paidFallback()) {
+              const text = await res.text()
+              const asItCame = () => new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers })
+              const paid = FREQUENCY.test(text) ? await paidIdOf(a, model) : null
+              const switched = paid ? withModel(body, paid) : null
+              res = switched ? await send(switched) : asItCame()
+            }
             // a signature WorkBuddy's own signing didn't make — a session
             // moved here from another provider keeps its thinking blocks,
             // and a truncated or altered one reads the same way — is 11159
@@ -7617,7 +7793,7 @@ function makePlugin(site) {
           let value
           let ok = true
           try {
-            value = await usageUncached(auth, outFetch)
+            value = await usageUncached(auth, outFetch, getAuth)
           } catch (e) {
             ok = false
             const failed = usageFailed(e)
@@ -7842,8 +8018,21 @@ function requestIdOf(v, at) {
 // answered isn't the account's.
 async function explained(res, elseHint = "") {
   const text = await readError(res).catch(() => "")
+  // A 429 names its reset twice: in the sentence and in the body's resetAt.
+  // The instant goes out as Retry-After (seconds) and as the epoch it is, so
+  // a client that reads one or the other rests on the vendor's own word
+  // rather than on how much of the sentence survived. WorkBuddy sends no
+  // Retry-After of its own on this path (measured 2026-12-24), so the plugin
+  // is the only place one can come from.
+  const resetAt = res.status === 429 ? resetAtOf(text) : NaN
+  const stamp = (headers) => {
+    if (!Number.isFinite(resetAt)) return headers
+    headers.set("Retry-After", String(Math.max(1, Math.ceil((resetAt - Date.now()) / 1000))))
+    headers.set("X-WorkBuddy-Reset-At", new Date(resetAt).toISOString())
+    return headers
+  }
   const again = (b) => {
-    const headers = new Headers(res.headers)
+    const headers = stamp(new Headers(res.headers))
     headers.delete("content-length")
     headers.delete("content-encoding")
     headers.set("X-Magpie-Sign-In", "kept")
@@ -7884,7 +8073,7 @@ async function explained(res, elseHint = "") {
   // before the hint, never after: the hint is the message's end.
   const where = isRefused ? `${REFUSED_DOC} — ` : ""
   msg = `${msg || `HTTP ${res.status}`} — ${where}${hint}`
-  const headers = new Headers(res.headers)
+  const headers = stamp(new Headers(res.headers))
   headers.set("content-type", "application/json")
   headers.delete("content-length")
   headers.delete("content-encoding")
@@ -7892,7 +8081,13 @@ async function explained(res, elseHint = "") {
   const status = other && res.status >= 500 ? 400 : res.status
   // the request id WorkBuddy gave it goes too, for the user to quote
   const requestId = requestIdOf(v, at)
-  const error = { message: msg, type, code: errCode, ...(requestId ? { request_id: requestId } : {}) }
+  const error = {
+    message: msg,
+    type,
+    code: errCode,
+    ...(requestId ? { request_id: requestId } : {}),
+    ...(Number.isFinite(resetAt) ? { reset_at: new Date(resetAt).toISOString() } : {}),
+  }
   return new Response(JSON.stringify({ error }), { status, statusText: status === res.status ? res.statusText : "Bad Request", headers })
 }
 
@@ -7900,4 +8095,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { withAuthLock, authLockPath, authWarnMode, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, readBody, fetchFailed, windowModel, resetOf, discountOf, running, kindsOf, creditWindow, hasCall, partType, isCompletion, namesEffort, effortsOf, authGc, authSidecar, authJournal, authReadSidecar, EXTRA_TOUCHED, EXTRA_CHARS, refreshDigest, refreshed, saveRenewed }
+export const _internal = { withAuthLock, authLockPath, authWarnMode, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, readBody, fetchFailed, windowModel, resetOf, resetAtOf, withModel, rateCapLines, FREQUENCY, discountOf, running, kindsOf, creditWindow, hasCall, partType, isCompletion, namesEffort, effortsOf, authGc, authSidecar, authJournal, authReadSidecar, EXTRA_TOUCHED, EXTRA_CHARS, refreshDigest, refreshed, saveRenewed }

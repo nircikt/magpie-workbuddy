@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 0.1.6
+
+- Added `paid_fallback` (on by default, off while "Free models only" is on): when a chat to a free model is refused with a spent-window 429 (`6004`/`6003`, "usage exceeds frequency limit"), the plugin reads `ModelRateLimitCap` from `/v3/config` and sends the same chat once more as the paid id named with `allowPaidSwitch: true`, charged in credits. Measured 2026-12-24 on WorkBuddy AI: `hy4flash-free` 429 → `hy4flash` 200, `kimi-k3.2-flash` 429 → `kimi-k3.2-flash-paid` 200, `deepseek-v4.1-flash` 429 → `deepseek-v4.1-flash-sg` 200 — the paid ids answered while the free ids were refused, and `-sg` did not share the refusal in these measurements. Non-window 429s (busy model, full queue, credits) are not switched.
+- While `paid_fallback` is on, a spent window whose model has a paid id is reported as an informational card (`aside: true`, showing the paid id and reset) instead of a `refused` card that holds the model; with the switch off the `refused` card and its hold are unchanged.
+- Preferred the refusal body's machine-readable `resetAt` (unix seconds) over the sentence in `resetOf`, and made `explained()` put `Retry-After` (seconds), `X-WorkBuddy-Reset-At` and `error.reset_at` on 429 responses that carry one (upstream sends none on this path).
+- Corrected `FREE_WINDOW_AI.cap` from `1e8` to `5e7`, matching upstream 0.2.84's measurement (plugins#2877: 26 windows between 48.7M and 50.5M tokens, `in + cache_read + out`). The 1e8 figure from the fork's 0.2.70 baseline no longer matched WorkBuddy AI.
+- Fixed a `ReferenceError` on the usage-meter renewal path: `usageUncached()` referenced `getAuth` without it being in scope, so a meter `401` ended as `"getAuth is not defined"` (`signIn: "kept"`) instead of renewing the sign-in. It now takes the hook's `getAuth` (found live 2026-12-24).
+- Added `tests/paid-fallback.test.mjs` (fallback on/off, exact reset preference, `Retry-After` stamping, `ModelRateLimitCap` parsing).
 ## 0.1.5
 
 - Removed the plugin's `magpie.maxConcurrency` cap (`1 -> 0`), so Magpie treats this plugin as declaring no local concurrency ceiling. User-level provider `accountConcurrency` and WorkBuddy's server-side quotas still apply.
