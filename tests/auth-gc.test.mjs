@@ -17,11 +17,12 @@ test("authGc expires pending logins and renewal sidecars by their own TTL", () =
   assert.ok(loginTtl < renewTtl, "fixture must distinguish the two TTLs")
   const write = (name, at) => writeFileSync(join(dir, name), JSON.stringify({ at }))
 
-  write("login-aaaa.json", now - loginTtl)          // expired login, even though inside the renew TTL
+  write("login-aaaa.json", now - loginTtl)          // expired login with only `at`, even though inside the renew TTL
   write("login-bbbb.json", now - loginTtl + 1)      // fresh login
   write("renew-aaaa.json", now - renewTtl)          // expired renewal sidecar
   write("renew-bbbb.json", now - renewTtl + 1)      // fresh renewal sidecar
-  writeFileSync(join(dir, "login-cccc.json"), JSON.stringify({ createdAt: now - loginTtl + 1000 })) // fresh, uses createdAt
+  writeFileSync(join(dir, "login-cccc.json"), JSON.stringify({ startedAt: now - loginTtl + 1000, expiresAt: now + 1000 })) // real pending-login shape, fresh
+  writeFileSync(join(dir, "login-dddd.json"), JSON.stringify({ startedAt: now - 1000, expiresAt: now - 1, status: "cancelled" })) // cancelled sign-in past expiresAt
   writeFileSync(join(dir, "renew-dddd.json"), JSON.stringify({ createdAt: now - renewTtl - 1 }))
   write("journal-eeee.json", now - 10 * renewTtl)   // journals are recovered separately, never GC'd here
   write("login-not-hex.json", now - 10 * renewTtl)  // unrelated files are left alone

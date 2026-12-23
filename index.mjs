@@ -324,11 +324,16 @@ function authGc(now = Date.now(), dir = AUTH_TX_DIR) {
     if (!/^(renew|login)-[0-9a-f]+\.json$/.test(name)) continue
     const file = join(dir, name)
     const got = authRead(file)
-    const at = Number(got?.at ?? got?.createdAt)
-    // Pending browser sign-ins live as long as the login they belong to; renewal
-    // sidecars only need to bridge the short hand-off between two processes.
-    const ttl = name.startsWith("login-") ? LOGIN_PENDING_MS : AUTH_SIDECAR_MS
-    if (got && Number.isFinite(at) && now - at >= ttl) expired.push(file)
+    const login = name.startsWith("login-")
+    // A pending sign-in records startedAt/expiresAt; a renewal sidecar records
+    // at. Pending browser sign-ins live as long as the login they belong to;
+    // renewal sidecars only bridge the short hand-off between two processes.
+    const at = Number(got?.at ?? got?.createdAt ?? got?.startedAt)
+    const expiresAt = login ? Number(got?.expiresAt) : NaN
+    const deadline = Number.isFinite(expiresAt) && expiresAt > 0
+      ? expiresAt
+      : (Number.isFinite(at) ? at + (login ? LOGIN_PENDING_MS : AUTH_SIDECAR_MS) : NaN)
+    if (got && Number.isFinite(deadline) && now >= deadline) expired.push(file)
   }
   for (const file of expired) authRemove(file)
   try {
