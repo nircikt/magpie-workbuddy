@@ -131,6 +131,54 @@ test("a spent free window is answered as the paid id the config names", async ()
   assert.match(text, /pong/)
 })
 
+// A free model's window is spent, but the paid id has no credits to go on
+// with: the free window's own refusal is the honest answer, not "credits
+// exhausted" on a model the user picked because it was free.
+test("a paid fallback turned away for credits keeps the free window's refusal", async () => {
+  const sent = []
+  const creditsOut = { code: 14018, msg: "Credits exhausted. WorkBuddy requires an active credit package even for 0-rate free models." }
+  const fetchStub = async (input, init) => {
+    const url = String(input)
+    if (url.endsWith("/v3/config")) {
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          data: {
+            models: [{ id: "hy4flash-free" }, { id: "hy4flash" }],
+            productFeaturesConfig: { ModelRateLimitCap: { lines: [{ allowPaidSwitch: true, freeId: "hy4flash-free", paidId: "hy4flash" }] } },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+    if (url.endsWith("/v2/chat/completions")) {
+      const model = JSON.parse(bodyText(init) || "{}").model
+      sent.push(model)
+      return model === "hy4flash-free"
+        ? new Response(JSON.stringify(REFUSAL), { status: 429, headers: { "content-type": "application/json" } })
+        : new Response(JSON.stringify(creditsOut), { status: 429, headers: { "content-type": "application/json" } })
+    }
+    return new Response(JSON.stringify({ code: 0 }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const plugin = await WorkBuddyAIAuthPlugin({
+    client: { auth: { async get() { return undefined }, async set() {}, async lock(_p, fn) { return await fn(undefined) }, recovering: new Set() }, app: { async log() {} } },
+    magpie: { option: () => undefined },
+    fetch: fetchStub,
+  })
+  const loader = await plugin.auth.loader(async () => ({ type: "oauth", access: "token", refresh: "refresh", uid: "u", accountId: "tester", domain: "www.workbuddy.ai", expires: Date.now() + 3600_000 }))
+  const res = await loader.fetch("https://www.workbuddy.ai/v2/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "hy4flash-free", messages: [{ role: "user", content: "ping" }], stream: true, max_tokens: 16 }),
+  })
+  assert.equal(res.status, 429)
+  assert.deepEqual(sent, ["hy4flash-free", "hy4flash"])
+  const text = await res.text()
+  assert.match(text, /frequency limit/)
+  assert.ok(!/Credits exhausted|14018|requires an active credit package/.test(text), text)
+  assert.ok(Number(res.headers.get("Retry-After")) >= 1)
+})
+
 // With the switch off the 429 goes to the client as it came, with the instant.
 test("with the fallback off the refusal goes to the client as it came", async () => {
   const sent = []

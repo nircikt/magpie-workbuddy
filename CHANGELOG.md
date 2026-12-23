@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.1.9
+
+- Fixed a free model being shown as `余额不足` when its account had no credits. WorkBuddy refuses even a 0-rate model (`kimi-k3.2-flash`) with 14018 on a 0-credit account, but `spareFree` had exempted free models from every credits window, so usage routing could pick such an account for a free model. Free models are now spared from the credits windows only while the account has credits left; at zero they stay counted, so routing skips the account instead of sending a guaranteed refusal.
+- When a free model's window is spent and the configured paid id is tried, a credits-exhausted answer from that paid id no longer replaces the free model's own 429 with `Credits exhausted`. The original spent-window refusal (with its reset) is returned, so a free model is not relabelled as a balance problem just because the paid fallback had nothing to spend.
+- Added `tests/free-routing.test.mjs` (credits-left, zero-credits, single-window and unknown-usage cases) and a paid-fallback regression for the 14018 answer.
+
 ## 0.1.8
 
 - `authGc` now follows the real pending-sign-in schema: `login-*.json` records carry `startedAt`/`expiresAt` (and a `status`, including `cancelled`), not `at`/`createdAt`. 0.1.7 stopped the crash but would still have kept an expired pending login forever; it now expires at `expiresAt`, falling back to `startedAt + LOGIN_PENDING_MS`. Renewal sidecars still expire at `at + AUTH_SIDECAR_MS`.
