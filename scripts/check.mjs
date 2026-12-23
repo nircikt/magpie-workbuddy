@@ -19,7 +19,7 @@ ok("main is index.mjs", pkg.main === "./index.mjs" && pkg.exports === "./index.m
 ok("Node >=20", /^>=\s*20(?:\.\d+)?(?:\D|$)/.test(pkg.engines?.node ?? ""))
 ok("provider ids preserved", JSON.stringify(Object.keys(pkg.magpie.providers)) === JSON.stringify(["workbuddy", "workbuddy-ai"]))
 ok("provider entries ids", pkg.magpie.providers.workbuddy.id === "workbuddy" && pkg.magpie.providers["workbuddy-ai"].id === "workbuddy-ai")
-ok("maxConcurrency is 1", pkg.magpie.maxConcurrency === 1)
+ok("maxConcurrency is unlimited", pkg.magpie.maxConcurrency === 0)
 ok("upstream exports both plugins", source.includes("export const WorkBuddyAuthPlugin") && source.includes("export const WorkBuddyAIAuthPlugin"))
 ok("no MCP tool text", !/\bmcp\b/i.test([pkg.magpie.name, JSON.stringify(pkg.magpie.providers)].join(" ")))
 ok("no absolute local paths", !/[A-Za-z]:\\\\|C:\\\\Users|D:\\\\DSH/.test(source))

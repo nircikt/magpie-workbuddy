@@ -1,5 +1,10 @@
 # CHANGELOG
 
+## 0.1.5
+
+- Removed the plugin's `magpie.maxConcurrency` cap (`1 -> 0`), so Magpie treats this plugin as declaring no local concurrency ceiling. User-level provider `accountConcurrency` and WorkBuddy's server-side quotas still apply.
+- Added a loader regression test that preserves HTTP 429 and `Retry-After` without issuing a second chat request or leaking credentials.
+
 ## 0.1.4
 
 - Fixed the false Windows warning `workbuddy-auth is not owner-only on this filesystem; restrict it with OS ACLs`. Windows has no POSIX owner/group/other mode bits; `statSync().mode` is synthesized from file attributes (ordinary files read as `0666`) regardless of the NTFS ACL. `authWarnMode` now runs the mode-bit check only on POSIX, where those bits are meaningful; Windows relies on the auth directory's owner-only NTFS ACL.
