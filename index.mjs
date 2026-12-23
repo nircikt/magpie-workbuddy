@@ -316,22 +316,24 @@ function clearJournals(keys) {
   for (const key of keys ?? []) authRemove(authJournal(key))
 }
 
-function authGc(now = Date.now()) {
+function authGc(now = Date.now(), dir = AUTH_TX_DIR) {
   let names = []
-  try { names = readdirSync(AUTH_TX_DIR) } catch { return }
+  try { names = readdirSync(dir) } catch { return }
   const expired = []
   for (const name of names) {
     if (!/^(renew|login)-[0-9a-f]+\.json$/.test(name)) continue
-    const file = join(AUTH_TX_DIR, name)
+    const file = join(dir, name)
     const got = authRead(file)
     const at = Number(got?.at ?? got?.createdAt)
-    const ttl = name.startsWith("login-") ? SIGN_IN_PENDING_MS : AUTH_SIDECAR_MS
+    // Pending browser sign-ins live as long as the login they belong to; renewal
+    // sidecars only need to bridge the short hand-off between two processes.
+    const ttl = name.startsWith("login-") ? LOGIN_PENDING_MS : AUTH_SIDECAR_MS
     if (got && Number.isFinite(at) && now - at >= ttl) expired.push(file)
   }
   for (const file of expired) authRemove(file)
   try {
-    const remaining = readdirSync(AUTH_TX_DIR).filter((n) => /^(renew|login)-[0-9a-f]+\.json$/.test(n))
-    for (const name of remaining.slice(32)) authRemove(join(AUTH_TX_DIR, name))
+    const remaining = readdirSync(dir).filter((n) => /^(renew|login)-[0-9a-f]+\.json$/.test(n))
+    for (const name of remaining.slice(32)) authRemove(join(dir, name))
   } catch {}
 }
 

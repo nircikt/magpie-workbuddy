@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## 0.1.7
+
+- Fixed the startup `ReferenceError: SIGN_IN_PENDING_MS is not defined` in `authGc` (present since 0.1.3). Whenever `~/.config/magpie/workbuddy-auth` held a pending `login-*.json` sidecar, both provider factories threw during plugin load, magpie logged `didn't load`, and the provider had no auth handler to renew or keep its accounts signed in. Pending sign-in sidecars now expire with `LOGIN_PENDING_MS` (the lifetime of the login they belong to); renewal sidecars keep `AUTH_SIDECAR_MS`.
+- `authGc(now, dir)` accepts an explicit directory so the GC contract is testable without touching live auth state.
+- Added `tests/auth-gc.test.mjs`: separate TTL boundaries for login and renew sidecars, unrelated files and journals untouched, missing directory tolerated, and a child-process load of both exported providers with a real `login-*.json` present under a temporary home.
+
 ## 0.1.6
 
 - Added `paid_fallback` (on by default, off while "Free models only" is on): when a chat to a free model is refused with a spent-window 429 (`6004`/`6003`, "usage exceeds frequency limit"), the plugin reads `ModelRateLimitCap` from `/v3/config` and sends the same chat once more as the paid id named with `allowPaidSwitch: true`, charged in credits. Measured 2026-12-24 on WorkBuddy AI: `hy4flash-free` 429 → `hy4flash` 200, `kimi-k3.2-flash` 429 → `kimi-k3.2-flash-paid` 200, `deepseek-v4.1-flash` 429 → `deepseek-v4.1-flash-sg` 200 — the paid ids answered while the free ids were refused, and `-sg` did not share the refusal in these measurements. Non-window 429s (busy model, full queue, credits) are not switched.
