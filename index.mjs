@@ -14,6 +14,7 @@ import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readFileS
 import { arch, cpus, homedir, hostname, release, totalmem, userInfo } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { createGunzip, gzipSync } from "node:zlib"
+import { attachDeviceToken, deviceToken, deviceTokenOff, gateDeviceToken, markTokenBad, status as deviceTokenStatus } from "./lib/device-token.mjs"
 
 // SIGN_IN is how a browser sign-in waits for WorkBuddy to confirm it:
 // asking every poll ms for at most total ms, each ask given ask ms to be
@@ -1052,6 +1053,26 @@ function sign(site, a, headers) {
   headers.set("X-IDE-Name", "WorkBuddy")
   headers.set("X-IDE-Version", site.app)
   for (const [k, v] of Object.entries(enterpriseHeaders(a))) headers.set(k, v)
+}
+
+// attachDeviceTokenFor puts the China build's device proof (X-Device-Token)
+// on a request whose build takes one, when this computer can make one (see
+// lib/device-token.mjs). That build's client has sent the header since its 5.13
+// line (a chat, the product config, the usage and check-in calls, speech), and
+// a 401 is what it is worth sending: WorkBuddy's client re-signs on one, each
+// re-sign spends the account's one-shot refresh token, and an account that
+// keeps meeting 401s ends revoked (12153) instead of answered. Whether the
+// gateway actually refuses a request that goes without it depends on the
+// account and the route (measured 2026-12-28: 200 without it on a free CN
+// account, at 5.12.3 and 5.13.2 alike), so the header is sent when one can
+// be made and the request goes as it did before when it can't. The
+// international build's client sends no such header and an API key's session
+// has none, so neither is given one.
+async function attachDeviceTokenFor(site, a, headers) {
+  if (!site || site.ai || a?.source === "key") return false
+  if (deviceTokenOff(site)) return false
+  const token = await deviceToken()
+  return token ? attachDeviceToken(headers, token) : false
 }
 
 // cliAgent is the User-Agent WorkBuddy's desktop CLI sends its API calls
@@ -4095,15 +4116,21 @@ const STATUS_TEXT = {
 const statusText = (n) => STATUS_TEXT[n] || `HTTP ${n}`
 
 // meterAsked is the billing API's reply to path, asked with a's sign-in.
-function meterAsked(outFetch, site, a, path, body = {}, signal = AbortSignal.timeout(20000)) {
-  return (outFetch ?? globalThis.fetch)(endpointOf(site, a) + path, {
+async function meterAsked(outFetch, site, a, path, body = {}, signal = AbortSignal.timeout(20000)) {
+  const headers = { "Content-Type": "application/json", Accept: "application/json", "User-Agent": "WorkBuddy/" + site.app,
+    Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
+    "X-IDE-Type": "WorkBuddy", ...enterpriseHeaders(a) }
+  const attached = await attachDeviceTokenFor(site, a, headers)
+  const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": "WorkBuddy/" + site.app,
-      Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
-      "X-IDE-Type": "WorkBuddy", ...enterpriseHeaders(a) },
+    headers,
     body: JSON.stringify(body),
     signal,
   })
+  // a 401 here with the header and not without it is the header's: it goes
+  // for the next ten minutes rather than turning every call into one
+  if (res.status === 401 && attached) markTokenBad()
+  return res
 }
 
 // EDGE_READS is how much of a request WorkBuddy's front door (APISIX, on
@@ -4798,7 +4825,9 @@ async function rateCapLines(outFetch, site, a) {
   headers.set("User-Agent", cliAgent(site))
   headers.set("X-Requested-With", "XMLHttpRequest")
   headers.set("Accept", "application/json")
+  const attached = await attachDeviceTokenFor(site, a, headers)
   const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + "/v3/config", { headers, signal: AbortSignal.timeout(15000) })
+  if (res.status === 401 && attached) markTokenBad()
   const text = await readBody(res)
   if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)
   const env = JSON.parse(text)
@@ -6447,7 +6476,9 @@ async function liveModels(outFetch, site, a) {
   headers.set("User-Agent", cliAgent(site))
   headers.set("X-Requested-With", "XMLHttpRequest")
   headers.set("Accept", "application/json")
+  const attached = await attachDeviceTokenFor(site, a, headers)
   const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + "/v3/config", { headers, signal: AbortSignal.timeout(15000) })
+  if (res.status === 401 && attached) markTokenBad()
   const text = await readBody(res)
   const env = JSON.parse(text)
   if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)
@@ -7276,6 +7307,11 @@ function makePlugin(site) {
   // on by default: magpie hands over the user's value, else the default;
   // OpenCode, with no magpie, has it on
   const dshOff = () => magpie?.option?.(site.id, HIDE_DSH) !== false
+  // DEVICE_TOKEN is the China build's own switch for the device proof
+  // (attachDeviceTokenFor): on unless turned off. The international build
+  // never has a token to send, whatever its provider says.
+  const DEVICE_TOKEN = "device_token"
+  gateDeviceToken(site.id, () => magpie?.option?.(site.id, DEVICE_TOKEN) === false)
   // onlyFree is a list with the switch on: its free models, or a failure
   // when there are none to tell (magpie then keeps the list it had)
   const onlyFree = (ms) => {
@@ -7309,7 +7345,9 @@ function makePlugin(site) {
     if (body == null) return speechFailure(400, "the request has no body")
     const ours = new WeakSet()
     const mark = (r) => (ours.add(r), r)
-    const ask = async (path, headers, b) => {
+    let sentWithToken = false
+    const ask = async (path, headers, b, bare = false) => {
+      sentWithToken = !bare && (await attachDeviceTokenFor(site, a, headers))
       try {
         const timeout = AbortSignal.timeout(30_000)
         const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout
@@ -7321,7 +7359,18 @@ function makePlugin(site) {
       }
     }
     const signed = async (send) => {
-      const res = await send()
+      let res = await send()
+      // as a chat's: a 401 to a request that carried the device token is
+      // asked again without it before the sign-in is touched
+      if (res.status === 401 && sentWithToken) {
+        await res.body?.cancel().catch(() => {})
+        const bare = await send(true)
+        if (bare.status !== 401) {
+          markTokenBad()
+          return bare
+        }
+        res = bare
+      }
       if (res.status !== 401 || !invalidToken(res)) return res
       await res.body?.cancel().catch(() => {})
       if (a.source === "key") return mark(keyRefused(site, true))
@@ -7338,7 +7387,7 @@ function makePlugin(site) {
       if (asked.error) return speechFailure(400, asked.error)
       const pcm = []
       for (const text of asked.parts) {
-        const res = await signed(() => ask("/agenttool/v1/tts", speechHeaders(a, true), JSON.stringify({ text })))
+        const res = await signed((bare) => ask("/agenttool/v1/tts", speechHeaders(a, true), JSON.stringify({ text }), bare))
         if (ours.has(res)) return res
         if (!res.ok) return refusedSpeech(res, what)
         const got = spokenPcm(await readBody(res, 8 << 20))
@@ -7350,7 +7399,7 @@ function makePlugin(site) {
     }
     const asked = await hearAsk(body, ctype)
     if (asked.error) return speechFailure(400, asked.error)
-    const res = await signed(() => ask("/agenttool/v1/asr", speechHeaders(a, false), asked.form))
+    const res = await signed((bare) => ask("/agenttool/v1/asr", speechHeaders(a, false), asked.form, bare))
     if (ours.has(res)) return res
     return heardAnswer(res, asked.format)
   }
@@ -7587,7 +7636,8 @@ function makePlugin(site) {
             // what the step's activity reports (#691) need of the chat,
             // read now: the chat is let go before it is sent
             const step = completion && site.ai && Array.isArray(chat?.messages) ? stepOf(chat) : null
-            const post = (b) => {
+            let sentWithToken = false
+            const post = async (b, bare = false) => {
               // sent as another account (reattend), the chat's conversation
               // id is that account's, and so is its growth event's
               const conv = headers.get("X-Conversation-ID") ?? ""
@@ -7597,6 +7647,12 @@ function makePlugin(site) {
               const z = gzipped(completion, b)
               if (z) headers.set("Content-Encoding", "gzip")
               else headers.delete("Content-Encoding")
+              // the China build's device proof goes out with every send,
+              // including the one sent again after a renewed sign-in. A
+              // send asked for as bare goes without it: a 401 that the same
+              // request without the header is not given is the header's,
+              // not the sign-in's (see send).
+              sentWithToken = !bare && (await attachDeviceTokenFor(site, a, headers))
               return outbound(moved(site, a, String(req ? req.url : input)), { ...init, method: init?.method ?? req?.method, headers, body: z ?? b }).then(
                 (res) => emptyRefusal(outFetch, site, a, res, init?.signal),
                 (e) => unanswered(outFetch, site, a, z ?? b, e, init?.signal),
@@ -7628,7 +7684,21 @@ function makePlugin(site) {
               // too, is answered so again without sending (refusedRefresh)
               const known = !renewed && refusedSignIn(site, a)
               if (known) return out(known, true)
-              const res = await post(b)
+              let res = await post(b)
+              // A 401 to a request that carried the device token may be the
+              // token's, not the sign-in's. The same request goes once
+              // without the header before any sign-in is renewed: a token
+              // this build's gateway won't take must never spend the
+              // account's one-shot refresh token.
+              if (res.status === 401 && sentWithToken && resendable(b)) {
+                await res.body?.cancel().catch(() => {})
+                const bare = await post(b, true)
+                if (bare.status !== 401) {
+                  markTokenBad()
+                  return bare
+                }
+                res = bare
+              }
               if (res.status !== 401) return res
               if (renewed) return out("it refused the token renewed for it too", invalidToken(res), res)
               // a key isn't renewed: the 401 says the key was refused
@@ -8124,4 +8194,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { withAuthLock, authLockPath, authWarnMode, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, spareFree, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, readBody, fetchFailed, windowModel, resetOf, resetAtOf, withModel, rateCapLines, FREQUENCY, discountOf, running, kindsOf, creditWindow, hasCall, partType, isCompletion, namesEffort, effortsOf, authGc, authSidecar, authJournal, authReadSidecar, EXTRA_TOUCHED, EXTRA_CHARS, refreshDigest, refreshed, saveRenewed }
+export const _internal = { attachDeviceTokenFor, deviceToken, deviceTokenStatus, deviceTokenOff, meterAsked, withAuthLock, authLockPath, authWarnMode, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, spareFree, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, readBody, fetchFailed, windowModel, resetOf, resetAtOf, withModel, rateCapLines, FREQUENCY, discountOf, running, kindsOf, creditWindow, hasCall, partType, isCompletion, namesEffort, effortsOf, authGc, authSidecar, authJournal, authReadSidecar, EXTRA_TOUCHED, EXTRA_CHARS, refreshDigest, refreshed, saveRenewed }

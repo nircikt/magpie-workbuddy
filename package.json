@@ -1,6 +1,6 @@
 {
   "name": "@nircikt/magpie-workbuddy",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "Hardened fork of the WorkBuddy provider plugin for magpie: CN workbuddy and global workbuddy-ai, tool surface unchanged.",
   "repository": {
     "type": "git",
@@ -25,7 +25,8 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "check": "node scripts/check.mjs",
-    "verify-release": "node scripts/verify-release.mjs"
+    "verify-release": "node scripts/verify-release.mjs",
+    "device-token": "node scripts/device-token-probe.mjs"
   },
   "keywords": [
     "magpie",
