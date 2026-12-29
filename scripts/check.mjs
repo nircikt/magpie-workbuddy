@@ -53,6 +53,7 @@ ok("CI triggers on version tags and runs the release gate", (() => {
   return y.includes("tags: ['v*']") && y.includes("startsWith(github.ref, 'refs/tags/v')") && y.includes("run: node --test") && !y.includes("tests/*.test.mjs")
 })())
 ok("release workflow exists", existsSync(resolve(root, ".github/workflows/release.yml")))
+ok("CI does not bypass remote tag verification", [".github/workflows/test.yml", ".github/workflows/release.yml"].every((p) => !readFileSync(resolve(root, p), "utf8").includes("VERIFY_REMOTE")))
 ok("CHANGELOG mentions current version", readFileSync(resolve(root, "CHANGELOG.md"), "utf8").includes(`## ${pkg.version}`))
 
 ok("README install spec", readme.includes("magpie plugin add github:nircikt/magpie-workbuddy#"))

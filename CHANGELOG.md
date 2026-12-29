@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 0.1.15
+
+- **CI / release**: removed `VERIFY_REMOTE=0` from both `.github/workflows/test.yml` and `.github/workflows/release.yml`, so the release gate now checks `git ls-remote origin` against the pinned commit on every tag push instead of skipping the remote tag assertion. `check.mjs` asserts neither workflow reintroduces the bypass.
+
 ## 0.1.14
 
 Full P0/P1/P2 hardening, observability and modularity pass:
