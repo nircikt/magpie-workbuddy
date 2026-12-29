@@ -21,7 +21,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: node scripts/check.mjs
-      - run: node --test tests/*.test.mjs
+      - run: node --test
       # On a tag the checkout is clean and HEAD equals the tag's commit, so
       # the release gate can verify the version pin, tests and check.mjs too.
       - name: Release gate

@@ -50,7 +50,7 @@ ok("switch script derives version from package.json", (() => {
 })())
 ok("CI triggers on version tags and runs the release gate", (() => {
   const y = readFileSync(resolve(root, ".github/workflows/test.yml"), "utf8")
-  return y.includes("tags: ['v*']") && y.includes("startsWith(github.ref, 'refs/tags/v')")
+  return y.includes("tags: ['v*']") && y.includes("startsWith(github.ref, 'refs/tags/v')") && y.includes("run: node --test") && !y.includes("tests/*.test.mjs")
 })())
 ok("release workflow exists", existsSync(resolve(root, ".github/workflows/release.yml")))
 ok("CHANGELOG mentions current version", readFileSync(resolve(root, "CHANGELOG.md"), "utf8").includes(`## ${pkg.version}`))
