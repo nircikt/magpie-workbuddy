@@ -26,6 +26,4 @@ jobs:
       # the release gate can verify the version pin, tests and check.mjs too.
       - name: Release gate
         if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          VERIFY_REMOTE: "0"
         run: node scripts/verify-release.mjs . ${{ github.ref_name }}

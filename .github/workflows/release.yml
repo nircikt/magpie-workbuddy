@@ -21,8 +21,6 @@ jobs:
         with:
           node-version: 22
       - name: Release gate
-        env:
-          VERIFY_REMOTE: "0"
         run: node scripts/verify-release.mjs . "${GITHUB_REF_NAME}" "$(git rev-parse HEAD)"
       - name: Extract changelog section
         shell: bash
