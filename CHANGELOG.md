@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 0.1.13
+
+- Replaced the hand-drawn purple/yellow "W" placeholder in `magpie.icon` with the official WorkBuddy logo SVG from `www.workbuddy.ai` / `www.workbuddy.cn` (identical on both sites), embedded as a self-contained `data:image/svg+xml;base64` URI. Added a `check.mjs` assertion so the data URI cannot regress to the old broken `;base64,` prefix.
+
 ## 0.1.12
 
 - Completed the remaining device-token discovery and routing fixes: a found module is re-resolved every 10 minutes (`SDK_FOUND_MS`) and every structural refusal — including `non-domestic` and `variant-unreadable` — invalidates the cached path, so installing or updating the app while magpie runs takes effect without a reload. `REFRESH_MS` drops from 4 to 3 minutes because the worker can receive an already cached token whose age is unknown.

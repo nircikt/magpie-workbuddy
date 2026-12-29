@@ -53,6 +53,15 @@ ok("behavior tests exercise 2MiB/550 edge", has("tests/redteam-injection.test.mj
 ok("behavior tests exercise auth replay/revocation", has("tests/redteam-injection.test.mjs", "resends exactly once") && has("tests/redteam-injection.test.mjs", "revoked refresh"))
 ok("redteam injection contract is explicit", has("tests/redteam-injection.test.mjs", "plugin must expose the injected fetch"))
 ok("device-token probe has an entry point", has("scripts/device-token-probe.mjs", "run().catch"))
+ok("magpie icon is a valid SVG data URI", (() => {
+  const icon = pkg.magpie?.icon ?? ""
+  if (!icon.startsWith("data:image/svg+xml;base64,")) return false
+  try {
+    return Buffer.from(icon.slice("data:image/svg+xml;base64,".length), "base64").toString("utf8").trimStart().startsWith("<svg")
+  } catch {
+    return false
+  }
+})())
 
 if (problems.length) {
   console.error(`\n${problems.length} check(s) failed`)
