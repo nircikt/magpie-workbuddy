@@ -88,6 +88,23 @@ value must be referenced, use a redacted or short-hashed form.
 | 2 MiB reset / upstream reset / DSML residue | 502 / `502` | none | Retry via provider group or change prompt/model. |
 | `content_filter` refusal-only stream | 200 stream emptied or 502 | none | Fail over; do not present as an answer. |
 
+## Device token (China build)
+
+`X-Device-Token` is minted by the WorkBuddy desktop app's own Turing Shield
+module in a short-lived child process; a failure here is always fail-closed
+and never changes the response contract above. With
+`WORKBUDDY_DEVICE_TOKEN_DEBUG=1`, the reason is printed to the console (never
+the token); `node scripts/device-token-probe.mjs` reports which module was
+found and what a mint returned.
+
+| Reason | Meaning | Effect | User action |
+|---|---|---|---|
+| `missing-sdk` | No loadable `native/turing-sdk` in the configured or default app directories. | No header is attached; the request is exactly as 0.1.9 sent it. | Install the China build's desktop app (5.13.x), or set `WORKBUDDY_DEVICE_TOKEN_SDK`; the search re-checks every 60 s. |
+| `non-domestic` / `variant-unreadable` | The module found belongs to another build, or its build marker is unreadable. | No header; 10-minute structural backoff. | Point `WORKBUDDY_DEVICE_TOKEN_SDK` at the China build's module; when several installs exist, the domestic one is preferred. |
+| `load-failed` / `unsupported` / `no-api` / `crash` | The native module could not be loaded or does not support this platform. | No header; 10-minute structural backoff, and the resolved path is invalidated so an app update is found. | Update/reinstall the desktop app; Windows and Linux need no extra step, macOS needs `lib/turing-pump.node` built with `scripts/build-turing-pump.sh`. |
+| `timeout` / `fetch-failed` / `empty` | The module did not answer in time or returned no usable token. | No header; 60-second retry. | Check `WORKBUDDY_DEVICE_TOKEN_TIMEOUT_MS` and the desktop app's sign-in; pass a hand-copied token via `WORKBUDDY_DEVICE_TOKEN_VALUE` only to verify. |
+| `refused` | A request that carried the token answered 401 while the same request without it was answered. | Token dropped; no other minted for 10 minutes. | None — the request already went out bare before any sign-in was renewed. This protects the one-shot refresh token from `12153`. |
+
 ## Red-team mode: what is implemented
 
 `options.redteam` is accepted as a test-only option marker. The current

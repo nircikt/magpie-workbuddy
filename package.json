@@ -1,6 +1,6 @@
 {
   "name": "@nircikt/magpie-workbuddy",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Hardened fork of the WorkBuddy provider plugin for magpie: CN workbuddy and global workbuddy-ai, tool surface unchanged.",
   "repository": {
     "type": "git",
@@ -37,7 +37,7 @@
   ],
   "magpie": {
     "name": "WorkBuddy",
-    "icon": ";base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTY3N2U5Ii8+PHRleHQgeD0iNjQiIHk9Ijc0IiBmb250LXNpemU9IjU0IiBmb250LWZhbWlseT0ic2Fucy1zZXJpZiIgZmlsbD0iI2ZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+VzwvdGV4dD48L3N2Zz4=",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4Ij48cmVjdCB3aWR0aD0iMTI4IiBoZWlnaHQ9IjEyOCIgcng9IjI4IiBmaWxsPSIjMTY3N2U5Ii8+PHRleHQgeD0iNjQiIHk9Ijc0IiBmb250LXNpemU9IjU0IiBmb250LWZhbWlseT0ic2Fucy1zZXJpZiIgZmlsbD0iI2ZmZiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+VzwvdGV4dD48L3N2Zz4=",
     "providers": {
       "workbuddy": {
         "id": "workbuddy",

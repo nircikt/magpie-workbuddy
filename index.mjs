@@ -1075,6 +1075,30 @@ async function attachDeviceTokenFor(site, a, headers) {
   return token ? attachDeviceToken(headers, token) : false
 }
 
+// askWithDeviceToken is the config/meter counterpart of the chat's and
+// speech's 401 guard: a 401 on a request that carried the token is sent once
+// more without the header before the token is blamed. Only when the bare
+// request is answered does the token get dropped for ten minutes; a real
+// sign-in refusal stays a sign-in refusal and can never be misread as the
+// header's fault.
+async function askWithDeviceToken(outFetch, site, a, url, init, headers) {
+  const attached = await attachDeviceTokenFor(site, a, headers)
+  const send = (h) => (outFetch ?? globalThis.fetch)(url, { ...init, headers: h })
+  const res = await send(headers)
+  if (res.status !== 401 || !attached) return res
+  await res.body?.cancel().catch(() => {})
+  const bare = headers instanceof Headers ? new Headers(headers) : { ...headers }
+  if (bare instanceof Headers) bare.delete("X-Device-Token")
+  else {
+    for (const key of Object.keys(bare)) {
+      if (key.toLowerCase() === "x-device-token") delete bare[key]
+    }
+  }
+  const answer = await send(bare)
+  if (answer.status !== 401) markTokenBad()
+  return answer
+}
+
 // cliAgent is the User-Agent WorkBuddy's desktop CLI sends its API calls
 // (a chat, the product config) with: UserAgentHttpInterceptor's
 // buildUserAgent puts the platform (CLIENT_INFO_PLATFORM "WorkBuddy", at
@@ -4120,17 +4144,11 @@ async function meterAsked(outFetch, site, a, path, body = {}, signal = AbortSign
   const headers = { "Content-Type": "application/json", Accept: "application/json", "User-Agent": "WorkBuddy/" + site.app,
     Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
     "X-IDE-Type": "WorkBuddy", ...enterpriseHeaders(a) }
-  const attached = await attachDeviceTokenFor(site, a, headers)
-  const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + path, {
+  return askWithDeviceToken(outFetch, site, a, endpointOf(site, a) + path, {
     method: "POST",
-    headers,
     body: JSON.stringify(body),
     signal,
-  })
-  // a 401 here with the header and not without it is the header's: it goes
-  // for the next ten minutes rather than turning every call into one
-  if (res.status === 401 && attached) markTokenBad()
-  return res
+  }, headers)
 }
 
 // EDGE_READS is how much of a request WorkBuddy's front door (APISIX, on
@@ -4825,9 +4843,7 @@ async function rateCapLines(outFetch, site, a) {
   headers.set("User-Agent", cliAgent(site))
   headers.set("X-Requested-With", "XMLHttpRequest")
   headers.set("Accept", "application/json")
-  const attached = await attachDeviceTokenFor(site, a, headers)
-  const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + "/v3/config", { headers, signal: AbortSignal.timeout(15000) })
-  if (res.status === 401 && attached) markTokenBad()
+  const res = await askWithDeviceToken(outFetch, site, a, endpointOf(site, a) + "/v3/config", { signal: AbortSignal.timeout(15000) }, headers)
   const text = await readBody(res)
   if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)
   const env = JSON.parse(text)
@@ -6476,9 +6492,7 @@ async function liveModels(outFetch, site, a) {
   headers.set("User-Agent", cliAgent(site))
   headers.set("X-Requested-With", "XMLHttpRequest")
   headers.set("Accept", "application/json")
-  const attached = await attachDeviceTokenFor(site, a, headers)
-  const res = await (outFetch ?? globalThis.fetch)(endpointOf(site, a) + "/v3/config", { headers, signal: AbortSignal.timeout(15000) })
-  if (res.status === 401 && attached) markTokenBad()
+  const res = await askWithDeviceToken(outFetch, site, a, endpointOf(site, a) + "/v3/config", { signal: AbortSignal.timeout(15000) }, headers)
   const text = await readBody(res)
   const env = JSON.parse(text)
   if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)

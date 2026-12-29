@@ -383,3 +383,12 @@ function verdictText(report) {
   if (report.verdict === "static-token") return "--no-mint，靠静态令牌可用"
   return "--no-mint，没找到模块"
 }
+// ---------------------------------------------------------------------------
+// 入口
+
+if (!options.help && !unknown.length) {
+  run().catch((error) => {
+    console.error(`探针自身出错: ${error?.stack || error}`)
+    process.exitCode = 1
+  })
+}

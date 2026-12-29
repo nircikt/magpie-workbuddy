@@ -127,6 +127,73 @@ test("the provider switch turns it off for that provider only", async () => {
   assert.equal(back[0].headers.get("x-device-token"), TOKEN)
 })
 
+test("a config 401 is asked once without the token before the token is blamed", async () => {
+  const seen = []
+  const stub = async (url, init) => {
+    seen.push(new Headers(init?.headers ?? {}))
+    if (seen.at(-1).get("x-device-token")) return new Response("401", { status: 401 })
+    return new Response(JSON.stringify({ data: { models: [] } }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    await I.liveModels(stub, site(false), account)
+    assert.equal(seen.length, 2)
+    assert.equal(seen[0].get("x-device-token"), TOKEN)
+    assert.equal(seen[1].get("x-device-token"), null)
+    assert.equal(deviceTokenStatus().lastError, "refused")
+  } finally {
+    reset()
+  }
+})
+
+test("a config 401 that persists without the token stays a sign-in refusal", async () => {
+  const seen = []
+  const stub = async (url, init) => {
+    seen.push(new Headers(init?.headers ?? {}))
+    return new Response("401", { status: 401 })
+  }
+  try {
+    await assert.rejects(() => I.liveModels(stub, site(false), account), /HTTP 401/)
+    assert.equal(seen.length, 2)
+    assert.equal(seen[0].get("x-device-token"), TOKEN)
+    assert.equal(seen[1].get("x-device-token"), null)
+    assert.notEqual(deviceTokenStatus().lastError, "refused")
+  } finally {
+    reset()
+  }
+})
+
+test("the meter retries a 401 bare on plain-object headers too", async () => {
+  const seen = []
+  const stub = async (url, init) => {
+    seen.push(init?.headers ?? {})
+    if (seen.at(-1)["X-Device-Token"]) return new Response("401", { status: 401 })
+    return new Response("{}", { status: 200 })
+  }
+  try {
+    await I.meterAsked(stub, site(false), account, "/billing/meter/get-user-resource-summary")
+    assert.equal(seen.length, 2)
+    assert.equal(seen[0]["X-Device-Token"], TOKEN)
+    assert.equal(seen[1]["X-Device-Token"], undefined)
+    assert.equal(deviceTokenStatus().lastError, "refused")
+  } finally {
+    reset()
+  }
+})
+
+test("a persistent meter 401 does not blame the token", async () => {
+  const seen = []
+  const stub = async (url, init) => (seen.push(init?.headers ?? {}), new Response("401", { status: 401 }))
+  try {
+    const res = await I.meterAsked(stub, site(false), account, "/billing/meter/get-user-resource-summary")
+    assert.equal(res.status, 401)
+    assert.equal(seen.length, 2)
+    assert.equal(seen[1]["X-Device-Token"], undefined)
+    assert.notEqual(deviceTokenStatus().lastError, "refused")
+  } finally {
+    reset()
+  }
+})
+
 test("attachDeviceTokenFor answers whether a header went on", async () => {
   assert.equal(await I.attachDeviceTokenFor(site(false), account, {}), true)
   assert.equal(await I.attachDeviceTokenFor(site(true), account, {}), false)

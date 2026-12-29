@@ -52,10 +52,10 @@ ok("behavior tests exercise error mapping", has("tests/behavior.test.mjs", "1114
 ok("behavior tests exercise 2MiB/550 edge", has("tests/redteam-injection.test.mjs", "2MiB") && has("tests/redteam-injection.test.mjs", "550"))
 ok("behavior tests exercise auth replay/revocation", has("tests/redteam-injection.test.mjs", "resends exactly once") && has("tests/redteam-injection.test.mjs", "revoked refresh"))
 ok("redteam injection contract is explicit", has("tests/redteam-injection.test.mjs", "plugin must expose the injected fetch"))
+ok("device-token probe has an entry point", has("scripts/device-token-probe.mjs", "run().catch"))
 
 if (problems.length) {
   console.error(`\n${problems.length} check(s) failed`)
   process.exit(1)
 }
 console.log("\nAll checks passed")
-

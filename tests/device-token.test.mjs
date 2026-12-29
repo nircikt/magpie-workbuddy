@@ -30,6 +30,7 @@ import {
   PUMP,
   REFRESH_MS,
   RETRY_MS,
+  SDK_MISS_MS,
   STRUCTURAL_MS,
   TIMEOUT_MS,
   _test,
@@ -306,7 +307,7 @@ test("deviceToken mints through the worker once and then answers from the cache"
     const after = readCalls(box.calls)
     assert.equal(after.fetchCount, 1)
     const configured = after.entries.find((entry) => entry.configure)
-    assert.deepEqual(configured.configure, [109144, "WorkBuddy", "5.12.3", false])
+    assert.deepEqual(configured.configure, [109144, "WorkBuddy", "5.13.2", false])
     const asked = after.entries.find((entry) => entry.fetch)
     assert.equal(asked.fetch.usingCachedMessage, true)
     assert.equal(asked.fetch.includesOutdatedMessage, true)
@@ -575,6 +576,118 @@ test("deviceTokenOff follows the gate a provider registered, and reset leaves it
     // leave no switch behind for anyone else in this process
     gateDeviceToken("workbuddy", () => false)
   } finally {
+    box.done()
+  }
+})
+
+// --- 12. a missing app is found again without a reload ------------------------
+
+test("a missing SDK is re-checked after SDK_MISS_MS so installing the app activates the layer", () => {
+  const box = sandbox()
+  try {
+    assert.equal(resolveSdk(), false)
+    writeSdk(box.sdkDir, box.calls)
+    process.env.WORKBUDDY_DEVICE_TOKEN_SDK = box.sdkDir
+    // still inside the miss TTL: the negative cache holds
+    assert.equal(resolveSdk(), false)
+    const realNow = Date.now
+    Date.now = () => realNow() + SDK_MISS_MS + 1
+    try {
+      const found = resolveSdk()
+      assert.notEqual(found, false)
+      assert.equal(found.dir, box.sdkDir)
+    } finally {
+      Date.now = realNow
+    }
+  } finally {
+    box.done()
+  }
+})
+
+// --- 13. variant preference across installs ----------------------------------
+
+test("resolveSdk prefers the China build over an unmarked or foreign module", () => {
+  const box = sandbox()
+  try {
+    const foreign = join(box.dir, "foreign")
+    const domestic = join(box.roots, "app", "resources", "app.asar.unpacked", "native", "turing-sdk")
+    mkdirSync(join(foreign, "build", "Release"), { recursive: true })
+    writeSdk(foreign, box.calls)
+    writeFileSync(join(foreign, "turing-sdk-variant.json"), JSON.stringify({ variant: "global" }))
+    writeSdk(domestic, box.calls)
+    mkdirSync(join(domestic, "build", "Release"), { recursive: true })
+    writeFileSync(join(domestic, "build", "Release", "turing-sdk-variant.json"), JSON.stringify({ variant: "domestic" }))
+    process.env.WORKBUDDY_DEVICE_TOKEN_SDK = foreign
+    process.env.WORKBUDDY_DEVICE_TOKEN_APP = join(box.roots, "app")
+
+    const found = resolveSdk()
+    assert.notEqual(found, false)
+    assert.equal(found.dir, domestic)
+    assert.equal(found.variant, "domestic")
+  } finally {
+    box.done()
+  }
+})
+
+// --- 14. a broken module can be replaced while magpie runs --------------------
+
+test("a failed load forgets the SDK path so an app update is picked up", async () => {
+  const box = sandbox()
+  try {
+    writeBrokenSdk(box.sdkDir, box.calls)
+    process.env.WORKBUDDY_DEVICE_TOKEN_SDK = box.sdkDir
+    reset()
+    assert.equal(await deviceToken(), "")
+    assert.equal(status().lastError, "load-failed")
+
+    // the app is repaired/updated in place: the resolved path was invalidated
+    // on load-failed, so the next resolution sees the new module
+    writeSdk(box.sdkDir, box.calls)
+    const found = resolveSdk()
+    assert.notEqual(found, false)
+    assert.equal(found.dir, box.sdkDir)
+    reset()
+    assert.equal(await deviceToken(), GOOD_TOKEN)
+  } finally {
+    box.done()
+  }
+})
+
+// --- 15. worker environment --------------------------------------------------
+
+test("the worker gets system variables but never token or proxy variables", async () => {
+  const box = sandbox()
+  const saved = new Map([
+    ["COMPUTERNAME", process.env.COMPUTERNAME],
+    ["HTTPS_PROXY", process.env.HTTPS_PROXY],
+    [STATIC_TOKEN_ENV, process.env[STATIC_TOKEN_ENV]],
+  ])
+  try {
+    const envDir = join(box.dir, "env-sdk")
+    mkdirSync(envDir, { recursive: true })
+    writeFileSync(join(envDir, "package.json"), JSON.stringify({ name: "env-turing", version: "1.0.0", main: "index.js" }))
+    writeFileSync(
+      join(envDir, "index.js"),
+      `"use strict"\nconst fs = require("node:fs")\nfs.appendFileSync(${JSON.stringify(box.calls)}, JSON.stringify(Object.keys(process.env).sort()) + "\\n")\nmodule.exports = { isSupported: () => true, configure() {}, fetchDeviceToken: () => Promise.resolve(${JSON.stringify(GOOD_TOKEN)}) }\n`,
+    )
+    process.env.COMPUTERNAME = "wb-device-token-test-host"
+    process.env.HTTPS_PROXY = "http://127.0.0.1:9"
+    process.env[STATIC_TOKEN_ENV] = "too-short-to-be-a-token"
+    process.env.WORKBUDDY_DEVICE_TOKEN_SDK = envDir
+    reset()
+    assert.equal(await deviceToken(), GOOD_TOKEN)
+    const keys = readCalls(box.calls).entries[0]
+    assert.ok(Array.isArray(keys))
+    assert.ok(keys.includes("COMPUTERNAME"))
+    assert.ok(keys.includes("WORKBUDDY_DEVICE_TOKEN_SDK_MODULE"))
+    assert.equal(keys.includes("WORKBUDDY_DEVICE_TOKEN_VALUE"), false)
+    assert.equal(keys.includes("HTTPS_PROXY"), false)
+    assert.equal(keys.includes("WORKBUDDY_DEVICE_TOKEN_SDK"), false)
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
     box.done()
   }
 })
