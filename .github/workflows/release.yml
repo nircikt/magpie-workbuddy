@@ -28,7 +28,7 @@ jobs:
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          awk -v v="$VERSION" '$0 ~ "^## " v "$" {p=1;next} p && /^## / {exit} p {print}' CHANGELOG.md > release-notes.md
+          awk -v v="$VERSION" '{ sub(/\r$/, "") } $0 == "## " v {p=1;next} p && /^## / {exit} p {print}' CHANGELOG.md > release-notes.md
           if [ ! -s release-notes.md ]; then echo "## $VERSION" > release-notes.md; fi
           cat release-notes.md
       - name: Create or update GitHub Release
