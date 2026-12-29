@@ -41,7 +41,7 @@ const site = (ai) => (ai ? I.SITES["workbuddy-ai"] : I.SITES.workbuddy)
 const account = { access: "access-token-abc", uid: "uid-1", domain: "copilot.tencent.com", source: "oauth" }
 const keyed = { key: "ck_1234567890", access: "ck_1234567890", uid: "anonymous_567890", source: "key" }
 
-const SET = ["WORKBUDDY_DEVICE_TOKEN_SDK", "WORKBUDDY_DEVICE_TOKEN_NODE", "WORKBUDDY_DEVICE_TOKEN_VALUE"]
+const SET = ["WORKBUDDY_DEVICE_TOKEN_SDK", "WORKBUDDY_DEVICE_TOKEN_NODE", "WORKBUDDY_DEVICE_TOKEN_AUTH_PATHS", "WORKBUDDY_DEVICE_TOKEN_VALUE"]
 const saved = {}
 let root = ""
 
@@ -51,6 +51,7 @@ before(() => {
   process.env.WORKBUDDY_DEVICE_TOKEN_SDK = fakeSdk(root)
   process.env.WORKBUDDY_DEVICE_TOKEN_NODE = process.execPath
   delete process.env.WORKBUDDY_DEVICE_TOKEN_VALUE
+  delete process.env.WORKBUDDY_DEVICE_TOKEN_AUTH_PATHS
   reset()
 })
 
@@ -192,6 +193,37 @@ test("a persistent meter 401 does not blame the token", async () => {
   } finally {
     reset()
   }
+})
+
+test("auth paths carry the token only when explicitly allowlisted", async () => {
+  const path = "/v2/plugin/auth/token/refresh"
+  assert.deepEqual(I.DEVICE_TOKEN_AUTH_PATHS(), [])
+  assert.deepEqual(await I.authDeviceHeaders(site(false), account, path), {})
+  process.env.WORKBUDDY_DEVICE_TOKEN_AUTH_PATHS = path
+  try {
+    assert.deepEqual(I.DEVICE_TOKEN_AUTH_PATHS(), [path])
+    const headers = await I.authDeviceHeaders(site(false), account, path)
+    assert.equal(headers["X-Device-Token"], TOKEN)
+    assert.deepEqual(await I.authDeviceHeaders(site(true), account, path), {})
+    assert.deepEqual(await I.authDeviceHeaders(site(false), keyed, path), {})
+    assert.deepEqual(await I.authDeviceHeaders(site(false), account, "/v2/other"), {})
+  } finally {
+    delete process.env.WORKBUDDY_DEVICE_TOKEN_AUTH_PATHS
+    reset()
+  }
+})
+
+test("a credits-exhausted 429 invalidates the cached credits read", async () => {
+  let calls = 0
+  const body = JSON.stringify({ code: 14018, msg: "Credits exhausted. WorkBuddy requires an active credit package even for 0-rate free models." })
+  const res = await I.explained(new Response(body, { status: 429 }), "", () => { calls += 1 })
+  assert.equal(res.status, 429)
+  assert.equal(calls, 1)
+  assert.match(await res.text(), /active credit package/)
+
+  const ok = await I.explained(new Response("{}", { status: 200 }), "", () => { calls += 1 })
+  assert.equal(ok.status, 200)
+  assert.equal(calls, 1)
 })
 
 test("attachDeviceTokenFor answers whether a header went on", async () => {

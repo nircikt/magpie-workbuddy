@@ -1,5 +1,13 @@
 # CHANGELOG
 
+## 0.1.12
+
+- Completed the remaining device-token discovery and routing fixes: a found module is re-resolved every 10 minutes (`SDK_FOUND_MS`) and every structural refusal — including `non-domestic` and `variant-unreadable` — invalidates the cached path, so installing or updating the app while magpie runs takes effect without a reload. `REFRESH_MS` drops from 4 to 3 minutes because the worker can receive an already cached token whose age is unknown.
+- `markTokenBad()` now takes a scope: the refusing route is banned for 10 minutes while all other routes pause for `TOKEN_BAD_MS` (2 minutes), instead of a global 10-minute ban on every route.
+- macOS pump path can be overridden with `WORKBUDDY_DEVICE_TOKEN_PUMP` (the build script accepts `-o` and honors the variable), and the README now directs macOS users to build it in magpie's installed plugin directory rather than a separate checkout. `resolveNode()` accepts `MAGPIE_NODE_PATH` and probes common Node locations when magpie's host is Bun.
+- Added `WORKBUDDY_DEVICE_TOKEN_AUTH_PATHS`, an empty-by-default allowlist of sign-in/refresh paths allowed to carry `X-Device-Token`, so a measured route can be enabled without risking a one-shot refresh token on unmeasured ones. A `14018` "Credits exhausted" refusal now invalidates the cached usage reading so routing re-checks live package state.
+- Tooling: `switch-workbuddy.ps1` detects the installed spec instead of assuming the old upstream one, `backup-magpie-config.ps1` skips missing files, CI covers Node 20/22/24 plus a tag release gate, and `tests/probe-smoke.test.mjs` exercises the probe's CLI entry point.
+
 ## 0.1.11
 
 - Hardened the device-token layer without changing how it is enabled or which requests it covers. The config (`/v3/config`, both the model list and the rate-cap read) and billing meter calls now retry a 401 once without `X-Device-Token` before blaming the token, matching the chat and speech guard: a real sign-in refusal stays a sign-in refusal, and the ten-minute token ban happens only when the bare request is answered.

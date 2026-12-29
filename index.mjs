@@ -782,7 +782,9 @@ function spend(site, a, save, key, outFetch) {
         "X-Auth-Refresh-Source": "plugin",
         "X-Domain": domainOf(site, a),
         ...enterpriseHeaders(a),
+        ...(await authDeviceHeaders(at(site, a), a, "/v2/plugin/auth/token/refresh")),
       }, {}, undefined, outFetch).catch((e) => {
+        if (e?.status === 401) markTokenBad(undefined, "auth:/v2/plugin/auth/token/refresh")
         if (refreshRefused(e)) refusedOnce(site, a, e)
         throw e
       })
@@ -1068,11 +1070,28 @@ function sign(site, a, headers) {
 // be made and the request goes as it did before when it can't. The
 // international build's client sends no such header and an API key's session
 // has none, so neither is given one.
-async function attachDeviceTokenFor(site, a, headers) {
+async function attachDeviceTokenFor(site, a, headers, scope = "") {
   if (!site || site.ai || a?.source === "key") return false
   if (deviceTokenOff(site)) return false
-  const token = await deviceToken()
+  const token = await deviceToken(scope)
   return token ? attachDeviceToken(headers, token) : false
+}
+
+// Measured allowlist of sign-in/refresh endpoints that need the China build's
+// device proof. Empty by default: a refresh token is one-shot, so attaching
+// the header to a route that does not want it can spend it and revoke the
+// sign-in (12153). Add a path after observing bare requests refused there.
+const DEVICE_TOKEN_AUTH_PATHS = () =>
+  (process.env.WORKBUDDY_DEVICE_TOKEN_AUTH_PATHS ?? "").split(",").map((s) => s.trim()).filter(Boolean)
+
+async function authDeviceHeaders(site, a, path) {
+  if (!site || site.ai || a?.source === "key" || deviceTokenOff(site)) return {}
+  if (!DEVICE_TOKEN_AUTH_PATHS().includes(path)) return {}
+  const token = await deviceToken(`auth:${path}`)
+  if (!token) return {}
+  const headers = {}
+  attachDeviceToken(headers, token)
+  return headers
 }
 
 // askWithDeviceToken is the config/meter counterpart of the chat's and
@@ -1081,8 +1100,8 @@ async function attachDeviceTokenFor(site, a, headers) {
 // request is answered does the token get dropped for ten minutes; a real
 // sign-in refusal stays a sign-in refusal and can never be misread as the
 // header's fault.
-async function askWithDeviceToken(outFetch, site, a, url, init, headers) {
-  const attached = await attachDeviceTokenFor(site, a, headers)
+async function askWithDeviceToken(outFetch, site, a, url, init, headers, scope = "config") {
+  const attached = await attachDeviceTokenFor(site, a, headers, scope)
   const send = (h) => (outFetch ?? globalThis.fetch)(url, { ...init, headers: h })
   const res = await send(headers)
   if (res.status !== 401 || !attached) return res
@@ -1095,7 +1114,7 @@ async function askWithDeviceToken(outFetch, site, a, url, init, headers) {
     }
   }
   const answer = await send(bare)
-  if (answer.status !== 401) markTokenBad()
+  if (answer.status !== 401) markTokenBad(undefined, scope)
   return answer
 }
 
@@ -4148,7 +4167,7 @@ async function meterAsked(outFetch, site, a, path, body = {}, signal = AbortSign
     method: "POST",
     body: JSON.stringify(body),
     signal,
-  }, headers)
+  }, headers, "meter")
 }
 
 // EDGE_READS is how much of a request WorkBuddy's front door (APISIX, on
@@ -4843,7 +4862,7 @@ async function rateCapLines(outFetch, site, a) {
   headers.set("User-Agent", cliAgent(site))
   headers.set("X-Requested-With", "XMLHttpRequest")
   headers.set("Accept", "application/json")
-  const res = await askWithDeviceToken(outFetch, site, a, endpointOf(site, a) + "/v3/config", { signal: AbortSignal.timeout(15000) }, headers)
+  const res = await askWithDeviceToken(outFetch, site, a, endpointOf(site, a) + "/v3/config", { signal: AbortSignal.timeout(15000) }, headers, "config")
   const text = await readBody(res)
   if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)
   const env = JSON.parse(text)
@@ -6492,7 +6511,7 @@ async function liveModels(outFetch, site, a) {
   headers.set("User-Agent", cliAgent(site))
   headers.set("X-Requested-With", "XMLHttpRequest")
   headers.set("Accept", "application/json")
-  const res = await askWithDeviceToken(outFetch, site, a, endpointOf(site, a) + "/v3/config", { signal: AbortSignal.timeout(15000) }, headers)
+  const res = await askWithDeviceToken(outFetch, site, a, endpointOf(site, a) + "/v3/config", { signal: AbortSignal.timeout(15000) }, headers, "config")
   const text = await readBody(res)
   const env = JSON.parse(text)
   if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)
@@ -7181,6 +7200,12 @@ function makePlugin(site) {
   const usageCache = new Map()
   const usageFlights = new Map()
   const usageKey = (auth) => [site.id, auth?.uid ?? "", auth?.access ?? "", auth?.refresh ?? "", auth?.source ?? "", auth?.type ?? ""].join("|")
+  // A "credits exhausted" refusal means the vendor's package state changed
+  // since the last credits read; drop the cached usage so the next routing
+  // decision re-reads live state instead of spending calls on stale credit.
+  const invalidateUsage = (auth) => {
+    if (auth) usageCache.delete(usageKey(auth))
+  }
   const usageFailed = (e) => {
     if (e instanceof Response) return { status: e.status, headers: e.headers, body: e }
     if (e?.error instanceof Response) return { status: e.error.status, headers: e.error.headers, body: e.error }
@@ -7361,7 +7386,7 @@ function makePlugin(site) {
     const mark = (r) => (ours.add(r), r)
     let sentWithToken = false
     const ask = async (path, headers, b, bare = false) => {
-      sentWithToken = !bare && (await attachDeviceTokenFor(site, a, headers))
+      sentWithToken = !bare && (await attachDeviceTokenFor(site, a, headers, "chat"))
       try {
         const timeout = AbortSignal.timeout(30_000)
         const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout
@@ -7380,7 +7405,7 @@ function makePlugin(site) {
         await res.body?.cancel().catch(() => {})
         const bare = await send(true)
         if (bare.status !== 401) {
-          markTokenBad()
+          markTokenBad(undefined, "chat")
           return bare
         }
         res = bare
@@ -7666,7 +7691,7 @@ function makePlugin(site) {
               // send asked for as bare goes without it: a 401 that the same
               // request without the header is not given is the header's,
               // not the sign-in's (see send).
-              sentWithToken = !bare && (await attachDeviceTokenFor(site, a, headers))
+              sentWithToken = !bare && (await attachDeviceTokenFor(site, a, headers, "speech"))
               return outbound(moved(site, a, String(req ? req.url : input)), { ...init, method: init?.method ?? req?.method, headers, body: z ?? b }).then(
                 (res) => emptyRefusal(outFetch, site, a, res, init?.signal),
                 (e) => unanswered(outFetch, site, a, z ?? b, e, init?.signal),
@@ -7708,7 +7733,7 @@ function makePlugin(site) {
                 await res.body?.cancel().catch(() => {})
                 const bare = await post(b, true)
                 if (bare.status !== 401) {
-                  markTokenBad()
+                  markTokenBad(undefined, "speech")
                   return bare
                 }
                 res = bare
@@ -7874,7 +7899,7 @@ function makePlugin(site) {
               dropOffline(offline, site.id, model)
             }
             // renewed here: a mark the account had comes off
-            if (res.status >= 400) return explained(res,native && !nativeOf(site, model) && [400, 404, 500].includes(res.status) ? messagesHint(site, model) : "")
+            if (res.status >= 400) return explained(res,native && !nativeOf(site, model) && [400, 404, 500].includes(res.status) ? messagesHint(site, model) : "", () => invalidateUsage(a))
             // kept as the account it went as, after any renewal
             const keptFor = extraConv ? extraScope(site, a, model, extraConv) : ""
             const relayed = async () => {
@@ -8129,7 +8154,7 @@ function requestIdOf(v, at) {
 // signedOut's. elseHint (messagesHint) is added to any other failure, which
 // then goes as the client's own mistake (400), as it is: a 500 it was
 // answered isn't the account's.
-async function explained(res, elseHint = "") {
+async function explained(res, elseHint = "", invalidate = null) {
   const text = await readError(res).catch(() => "")
   // A 429 names its reset twice: in the sentence and in the body's resetAt.
   // The instant goes out as Retry-After (seconds) and as the epoch it is, so
@@ -8181,6 +8206,7 @@ async function explained(res, elseHint = "") {
   const hint = isRefused ? REFUSED_HINT : isRestricted ? RESTRICTED_HINT : isExhausted ? EXHAUSTED_HINT : elseHint
   const type = isRefused || isRestricted ? "permission_error" : isExhausted ? "insufficient_quota" : "invalid_request_error"
   const errCode = isRefused || other ? null : isRestricted ? RESTRICTED_CODE : 14018
+  if (isExhausted) invalidate?.()
   // a refusal says where its fix is written down, so whoever holds the error
   // — the person, or the agent they paste it to — can go and read it. It goes
   // before the hint, never after: the hint is the message's end.
@@ -8208,4 +8234,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { attachDeviceTokenFor, deviceToken, deviceTokenStatus, deviceTokenOff, meterAsked, withAuthLock, authLockPath, authWarnMode, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, spareFree, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, readBody, fetchFailed, windowModel, resetOf, resetAtOf, withModel, rateCapLines, FREQUENCY, discountOf, running, kindsOf, creditWindow, hasCall, partType, isCompletion, namesEffort, effortsOf, authGc, authSidecar, authJournal, authReadSidecar, EXTRA_TOUCHED, EXTRA_CHARS, refreshDigest, refreshed, saveRenewed }
+export const _internal = { DEVICE_TOKEN_AUTH_PATHS, authDeviceHeaders, attachDeviceTokenFor, deviceToken, deviceTokenStatus, deviceTokenOff, meterAsked, withAuthLock, authLockPath, authWarnMode, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, spareFree, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, readBody, fetchFailed, windowModel, resetOf, resetAtOf, withModel, rateCapLines, FREQUENCY, discountOf, running, kindsOf, creditWindow, hasCall, partType, isCompletion, namesEffort, effortsOf, authGc, authSidecar, authJournal, authReadSidecar, EXTRA_TOUCHED, EXTRA_CHARS, refreshDigest, refreshed, saveRenewed }

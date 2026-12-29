@@ -26,7 +26,7 @@ import { existsSync } from "node:fs"
 import { relative } from "node:path"
 import {
   _test,
-  PUMP,
+  pumpPath,
   deviceToken as mintDeviceToken,
   resolveSdk,
   setDeviceTokenLog,
@@ -109,6 +109,9 @@ const ENV_KEYS = [
   "WORKBUDDY_DEVICE_TOKEN_VERSION",
   "WORKBUDDY_DEVICE_TOKEN_CHANNEL",
   "WORKBUDDY_DEVICE_TOKEN_KEYCHAIN",
+  "WORKBUDDY_DEVICE_TOKEN_PUMP",
+  "WORKBUDDY_DEVICE_TOKEN_AUTH_PATHS",
+  "MAGPIE_NODE_PATH",
 ]
 
 // 每种失败给一句话的下一步，别让人对着错误码猜。
@@ -198,7 +201,7 @@ async function run() {
       module: found ? String(sdk.module ?? "") : "",
       variant: found ? String(sdk.variant ?? "") : "",
       pump: Boolean(before.pump),
-      pumpPath: PUMP,
+      pumpPath: pumpPath(),
     },
     candidates,
     appRoots: roots,

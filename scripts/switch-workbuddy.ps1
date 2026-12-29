@@ -1,5 +1,5 @@
 param(
-  [Parameter(Mandatory=$true)][string]$Sha,
+  [string]$Sha = "v0.1.12",
   [switch]$Rollback
 )
 
@@ -23,8 +23,21 @@ magpie plugin list
 magpie providers
 magpie models
 
+# Remove whichever WorkBuddy plugin spec is installed, not just the upstream
+# one: the current plugin may already be a pinned tag or commit of this fork.
+$lines = @(magpie plugin list)
+$installed = @($lines | ForEach-Object {
+  if ($_ -match 'github:nircikt/magpie-workbuddy#[^\s]+') { $matches[0] }
+  elseif ($_ -match [regex]::Escape($oldSpec)) { $matches[0] }
+} | Select-Object -Unique)
+foreach ($spec in $installed) {
+  if ($spec -ne $newSpec) {
+    Write-Host "Removing installed plugin: $spec"
+    magpie plugin rm $spec
+  }
+}
+
 Write-Host "Switching WorkBuddy provider plugin to $newSpec"
-magpie plugin rm $oldSpec
 magpie plugin add $newSpec
 Start-Sleep -Seconds 3
 magpie provider on workbuddy

@@ -103,7 +103,9 @@ found and what a mint returned.
 | `non-domestic` / `variant-unreadable` | The module found belongs to another build, or its build marker is unreadable. | No header; 10-minute structural backoff. | Point `WORKBUDDY_DEVICE_TOKEN_SDK` at the China build's module; when several installs exist, the domestic one is preferred. |
 | `load-failed` / `unsupported` / `no-api` / `crash` | The native module could not be loaded or does not support this platform. | No header; 10-minute structural backoff, and the resolved path is invalidated so an app update is found. | Update/reinstall the desktop app; Windows and Linux need no extra step, macOS needs `lib/turing-pump.node` built with `scripts/build-turing-pump.sh`. |
 | `timeout` / `fetch-failed` / `empty` | The module did not answer in time or returned no usable token. | No header; 60-second retry. | Check `WORKBUDDY_DEVICE_TOKEN_TIMEOUT_MS` and the desktop app's sign-in; pass a hand-copied token via `WORKBUDDY_DEVICE_TOKEN_VALUE` only to verify. |
-| `refused` | A request that carried the token answered 401 while the same request without it was answered. | Token dropped; no other minted for 10 minutes. | None — the request already went out bare before any sign-in was renewed. This protects the one-shot refresh token from `12153`. |
+| `refused` | A request that carried the token answered 401 while the same request without it was answered. | Token dropped; the refusing route pauses 10 minutes, other routes 2 minutes. | None — the request already went out bare before any sign-in was renewed. This protects the one-shot refresh token from `12153`. |
+
+Sign-in/refresh endpoints carry no device header by default. If a route is measured to require it, add the path to `WORKBUDDY_DEVICE_TOKEN_AUTH_PATHS` (comma separated); a 401 there bans that auth path's token without retrying the one-shot refresh. A `14018` "Credits exhausted" refusal invalidates the account's cached usage reading so the next routing decision sees live package state, and leaves `X-Magpie-Sign-In: kept`.
 
 ## Red-team mode: what is implemented
 

@@ -30,15 +30,18 @@ import {
   PUMP,
   REFRESH_MS,
   RETRY_MS,
+  SDK_FOUND_MS,
   SDK_MISS_MS,
   STRUCTURAL_MS,
   TIMEOUT_MS,
+  TOKEN_BAD_MS,
   _test,
   attachDeviceToken,
   deviceToken,
   deviceTokenOff,
   disabled,
   gateDeviceToken,
+  markTokenBad,
   reset,
   resolveNode,
   resolveSdk,
@@ -206,13 +209,17 @@ function readCalls(path) {
 
 test("the published timings and the pump path keep their shape", () => {
   assert.equal(TIMEOUT_MS, 15_000)
-  assert.equal(REFRESH_MS, 4 * 60 * 1000)
+  assert.equal(REFRESH_MS, 3 * 60 * 1000)
   assert.equal(FRESH_MS, 5 * 60 * 1000)
   assert.equal(RETRY_MS, 60 * 1000)
   assert.equal(STRUCTURAL_MS, 10 * 60 * 1000)
+  assert.equal(SDK_MISS_MS, 60 * 1000)
+  assert.equal(SDK_FOUND_MS, 10 * 60 * 1000)
+  assert.equal(TOKEN_BAD_MS, 2 * 60 * 1000)
   // a token is replaced before it goes stale, and a plain failure is retried
   // long before a structural one
   assert.ok(REFRESH_MS < FRESH_MS)
+  assert.ok(TOKEN_BAD_MS < STRUCTURAL_MS)
   assert.ok(RETRY_MS < STRUCTURAL_MS)
   assert.ok(PUMP.endsWith("turing-pump.node"))
 })
@@ -688,6 +695,111 @@ test("the worker gets system variables but never token or proxy variables", asyn
       if (value === undefined) delete process.env[name]
       else process.env[name] = value
     }
+    box.done()
+  }
+})
+
+// --- 16. a found SDK is re-checked after SDK_FOUND_MS ------------------------
+
+test("a found SDK is re-resolved after SDK_FOUND_MS so an app update is picked up", () => {
+  const box = sandbox()
+  try {
+    writeSdk(box.sdkDir, box.calls)
+    process.env.WORKBUDDY_DEVICE_TOKEN_SDK = box.sdkDir
+    const first = resolveSdk()
+    assert.notEqual(first, false)
+    const other = join(box.dir, "other-sdk")
+    writeSdk(other, box.calls)
+    process.env.WORKBUDDY_DEVICE_TOKEN_SDK = other
+    assert.equal(resolveSdk().dir, box.sdkDir, "inside the TTL the found path stays")
+    const realNow = Date.now
+    Date.now = () => realNow() + SDK_FOUND_MS + 1
+    try {
+      assert.equal(resolveSdk().dir, other)
+    } finally {
+      Date.now = realNow
+    }
+  } finally {
+    box.done()
+  }
+})
+
+// --- 17. non-domestic invalidates the resolved path --------------------------
+
+test("a foreign module is not cached across the structural backoff", async () => {
+  const box = sandbox()
+  try {
+    const foreign = join(box.dir, "foreign")
+    const domestic = join(box.roots, "app", "resources", "app.asar.unpacked", "native", "turing-sdk")
+    mkdirSync(join(foreign, "build", "Release"), { recursive: true })
+    writeSdk(foreign, box.calls)
+    writeFileSync(join(foreign, "turing-sdk-variant.json"), JSON.stringify({ variant: "global" }))
+    process.env.WORKBUDDY_DEVICE_TOKEN_SDK = foreign
+    process.env.WORKBUDDY_DEVICE_TOKEN_APP = join(box.roots, "app")
+
+    assert.equal(resolveSdk().dir, foreign)
+    assert.equal(await deviceToken(), "")
+    // installing the domestic app during the backoff is picked up on retry
+    writeSdk(domestic, box.calls)
+    mkdirSync(join(domestic, "build", "Release"), { recursive: true })
+    writeFileSync(join(domestic, "build", "Release", "turing-sdk-variant.json"), JSON.stringify({ variant: "domestic" }))
+    assert.equal(resolveSdk().dir, domestic)
+    assert.equal(status().lastError, "non-domestic")
+    reset()
+    assert.equal(await deviceToken(), GOOD_TOKEN)
+  } finally {
+    box.done()
+  }
+})
+
+// --- 18. scoped token refusal ------------------------------------------------
+
+test("a refused token pauses every route briefly and the refusing route for ten minutes", async () => {
+  const box = sandbox()
+  const savedNode = process.env.MAGPIE_NODE_PATH
+  try {
+    delete process.env.MAGPIE_NODE_PATH
+    writeSdk(box.sdkDir, box.calls)
+    process.env.WORKBUDDY_DEVICE_TOKEN_SDK = box.sdkDir
+    assert.equal(await deviceToken("chat"), GOOD_TOKEN)
+
+    markTokenBad(undefined, "meter")
+    assert.equal(status().lastError, "refused")
+    assert.ok(status().retryInMs <= TOKEN_BAD_MS)
+    assert.deepEqual(status().badRoutes, ["meter"])
+
+    const realNow = Date.now
+    Date.now = () => realNow() + TOKEN_BAD_MS + 1000
+    try {
+      assert.equal(await deviceToken("meter"), "", "the refusing route stays off")
+      assert.equal(await deviceToken("chat"), GOOD_TOKEN, "another route resumes")
+      assert.equal(await deviceToken("meter"), "", "the ban holds even with a cached token")
+    } finally {
+      Date.now = realNow
+    }
+  } finally {
+    if (savedNode === undefined) delete process.env.MAGPIE_NODE_PATH
+    else process.env.MAGPIE_NODE_PATH = savedNode
+    box.done()
+  }
+})
+
+// --- 19. node discovery ------------------------------------------------------
+
+test("resolveNode honors MAGPIE_NODE_PATH", () => {
+  const box = sandbox()
+  const saved = process.env.MAGPIE_NODE_PATH
+  try {
+    delete process.env.MAGPIE_NODE_PATH
+    delete process.env.WORKBUDDY_DEVICE_TOKEN_NODE
+    assert.ok(resolveNode())
+    process.env.MAGPIE_NODE_PATH = "/custom/node"
+    assert.equal(resolveNode(), "/custom/node")
+    process.env.WORKBUDDY_DEVICE_TOKEN_NODE = "/explicit/node"
+    assert.equal(resolveNode(), "/explicit/node")
+  } finally {
+    if (saved === undefined) delete process.env.MAGPIE_NODE_PATH
+    else process.env.MAGPIE_NODE_PATH = saved
     box.done()
   }
 })
