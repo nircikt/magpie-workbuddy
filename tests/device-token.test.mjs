@@ -739,10 +739,14 @@ test("a foreign module is not cached across the structural backoff", async () =>
 
     assert.equal(resolveSdk().dir, foreign)
     assert.equal(await deviceToken(), "")
+    // diagnostics must not re-cache the foreign module a refusal just dropped
+    assert.equal(status().sdkDir, foreign)
+    assert.equal(status().lastError, "non-domestic")
     // installing the domestic app during the backoff is picked up on retry
     writeSdk(domestic, box.calls)
     mkdirSync(join(domestic, "build", "Release"), { recursive: true })
     writeFileSync(join(domestic, "build", "Release", "turing-sdk-variant.json"), JSON.stringify({ variant: "domestic" }))
+    assert.equal(status().sdkDir, domestic)
     assert.equal(resolveSdk().dir, domestic)
     assert.equal(status().lastError, "non-domestic")
     reset()

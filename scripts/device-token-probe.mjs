@@ -128,7 +128,7 @@ function adviceFor(reason, context) {
     case "unsupported":
       return "该模块自报不支持当前平台/架构：换成对应架构的桌面端；本机不需要的话可以用 MAGPIE_WORKBUDDY_DEVICE_TOKEN=0 关掉这个功能。"
     case "timeout":
-      return `模块在 ${context.timeoutMs} ms 内没应答：macOS 上需要先编译 lib/turing-pump.node（scripts/build-turing-pump.sh），也可以调大 WORKBUDDY_DEVICE_TOKEN_TIMEOUT_MS 再试。`
+      return `模块在 ${context.timeoutMs} ms 内没应答：macOS 上要在 magpie 实际加载的已安装插件目录里跑 scripts/build-turing-pump.sh 生成泵，再用 WORKBUDDY_DEVICE_TOKEN_PUMP 指向该 .node（默认找同目录的 lib/turing-pump.node）；也可以调大 WORKBUDDY_DEVICE_TOKEN_TIMEOUT_MS 再试。`
     case "empty":
       return "模块答了一个空的、或不像令牌的值：升级 WorkBuddy 桌面端，让它的 Turing Shield 版本跟插件对得上。"
     case "no-api":
@@ -192,7 +192,13 @@ async function run() {
       nodeForMint: String(before.node ?? ""),
       timeoutMs: limit,
     },
-    switch: { disabled: before.disabled },
+    switch: {
+      disabled: before.disabled,
+      retryInMs: Number(before.retryInMs) || 0,
+      badRoutes: Array.isArray(before.badRoutes) ? [...before.badRoutes] : [],
+      mintCount: Number(before.mintCount) || 0,
+      failureCounts: before.failureCounts && typeof before.failureCounts === "object" ? { ...before.failureCounts } : {},
+    },
     staticToken: staticInfo,
     env: Object.fromEntries(ENV_KEYS.map((name) => [name, envValue(name)])),
     sdk: {
@@ -227,6 +233,8 @@ async function run() {
     report.exitCode = usable ? 0 : 1
     if (!found && staticToken) report.notes.push("没找到本机模块，但 WORKBUDDY_DEVICE_TOKEN_VALUE 里有可用令牌，实际请求不依赖这次查找。")
     if (!found && !staticToken) report.notes.push("--no-mint：只报告查找结论，没有尝试铸造。")
+    if (report.switch.retryInMs > 0) report.notes.push(`当前令牌退避中（约 ${Math.ceil(report.switch.retryInMs / 1000)} 秒内全局暂停；被拒绝的路由单独暂停 10 分钟）。`)
+    if (report.switch.badRoutes.length) report.notes.push(`被拒绝并单独暂停的路由：${report.switch.badRoutes.join("、")}。`)
     return finish(report)
   }
 
@@ -301,6 +309,9 @@ function render(report) {
   field("铸造用 node", report.runtime.nodeForMint)
   field("铸造超时", `${report.runtime.timeoutMs} ms（WORKBUDDY_DEVICE_TOKEN_TIMEOUT_MS 可改）`)
   field("总开关", report.switch.disabled ? "已关闭（MAGPIE_WORKBUDDY_DEVICE_TOKEN=0/false/off/no）" : "开启")
+  if (report.switch.retryInMs > 0) field("全局退避", `${report.switch.retryInMs} ms（约 ${Math.ceil(report.switch.retryInMs / 1000)} 秒）`)
+  if (report.switch.badRoutes.length) field("拒绝路由", `${report.switch.badRoutes.length} 个：${report.switch.badRoutes.join("、")}`)
+  field("计数", `成功铸造 ${report.switch.mintCount} 次；失败 ${Object.entries(report.switch.failureCounts).map(([k, n]) => `${k}=${n}`).join("、") || "0"}`)
   field(
     "静态令牌",
     report.staticToken.set

@@ -1,0 +1,43 @@
+# GitHub Actions — tag-driven release
+
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Release gate
+        env:
+          VERIFY_REMOTE: "0"
+        run: node scripts/verify-release.mjs . "${GITHUB_REF_NAME}" "$(git rev-parse HEAD)"
+      - name: Extract changelog section
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v v="$VERSION" '$0 ~ "^## " v "$" {p=1;next} p && /^## / {exit} p {print}' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then echo "## $VERSION" > release-notes.md; fi
+          cat release-notes.md
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release edit "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --notes-file release-notes.md
+          fi

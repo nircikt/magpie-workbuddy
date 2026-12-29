@@ -21,9 +21,8 @@ ok("provider ids preserved", JSON.stringify(Object.keys(pkg.magpie.providers)) =
 ok("provider entries ids", pkg.magpie.providers.workbuddy.id === "workbuddy" && pkg.magpie.providers["workbuddy-ai"].id === "workbuddy-ai")
 ok("maxConcurrency is unlimited", pkg.magpie.maxConcurrency === 0)
 ok("upstream exports both plugins", source.includes("export const WorkBuddyAuthPlugin") && source.includes("export const WorkBuddyAIAuthPlugin"))
+ok("index.mjs delegates to lib modules", ["device-token.mjs", "wb-http.mjs", "wb-schema.mjs", "wb-speech.mjs", "wb-errors.mjs"].every((m) => source.includes(`./lib/${m}`)))
 ok("no MCP tool text", !/\bmcp\b/i.test([pkg.magpie.name, JSON.stringify(pkg.magpie.providers)].join(" ")))
-ok("no absolute local paths", !/[A-Za-z]:\\\\|C:\\\\Users|D:\\\\DSH/.test(source))
-ok("no single-backslash absolute local paths", !/[A-Za-z]:\\Users\\|D:\\DSH NEXT|C:\\Users/.test(source))
 ok("no token literals", !/(sk-[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{20,})/.test(source))
 ok("encoding clean", !source.includes("\uFFFD"))
 const allFiles = []
@@ -37,12 +36,24 @@ const walk = (dir) => {
 }
 walk(root)
 ok("all source files encoding clean", allFiles.every((p) => !readFileSync(p, "utf8").includes("\uFFFD")))
+const localPath = /[A-Za-z]:\\(?:Users|AppData)|D:\\DSH NEXT/
+ok("no absolute local paths in any source file", allFiles.every((p) => !localPath.test(readFileSync(p, "utf8"))))
 ok("files whitelist includes lib", (pkg.files ?? []).some((x) => x.startsWith("lib")))
 ok("verify-release has no TDZ", (() => {
   const v = readFileSync(resolve(root, "scripts/verify-release.mjs"), "utf8")
   return v.indexOf("const git =") < v.indexOf("git([")
 })())
 ok("backup script uses USERPROFILE", !readFileSync(resolve(root, "scripts/backup-magpie-config.ps1"), "utf8").includes("C:\\Users\\c"))
+ok("switch script derives version from package.json", (() => {
+  const s = readFileSync(resolve(root, "scripts/switch-workbuddy.ps1"), "utf8")
+  return s.includes(".version") && !/\$Sha\s*=\s*"v\d/.test(s)
+})())
+ok("CI triggers on version tags and runs the release gate", (() => {
+  const y = readFileSync(resolve(root, ".github/workflows/test.yml"), "utf8")
+  return y.includes("tags: ['v*']") && y.includes("startsWith(github.ref, 'refs/tags/v')")
+})())
+ok("release workflow exists", existsSync(resolve(root, ".github/workflows/release.yml")))
+ok("CHANGELOG mentions current version", readFileSync(resolve(root, "CHANGELOG.md"), "utf8").includes(`## ${pkg.version}`))
 
 ok("README install spec", readme.includes("magpie plugin add github:nircikt/magpie-workbuddy#"))
 ok("README pins the current release tag", readme.includes(`github:nircikt/magpie-workbuddy#v${pkg.version}`))

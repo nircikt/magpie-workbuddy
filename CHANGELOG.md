@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## 0.1.14
+
+Full P0/P1/P2 hardening, observability and modularity pass:
+
+- **CI / release**: `test.yml` now triggers on `v*` tags (the tag-only release gate was previously dead code) and runs on Windows, Ubuntu and macOS × Node 20/22/24. `verify-release.mjs` actually executes the test suite and checks the CHANGELOG version entry. Added `.github/workflows/release.yml` to run the release gate and generate GitHub Release notes from the matching CHANGELOG section on tag push.
+- **Switch script / self-check**: `switch-workbuddy.ps1` reads its default tag from `package.json` instead of a stale hardcoded `v0.1.12`. `check.mjs` now scans all source files for absolute local paths (not just `index.mjs`), asserts the tag trigger, release workflow, CHANGELOG entry, lib delegation and dynamic switch-script version.
+- **Device token**: `status()` uses `resolveSdk({ peek: true })` so diagnostics never re-cache a module a refusal just invalidated. `status()` and `device-token-probe` expose token-free `mintCount` / `failureCounts` counters plus current `retryInMs` / `badRoutes`; the macOS timeout advice now names `WORKBUDDY_DEVICE_TOKEN_PUMP` and the installed plugin directory.
+- **Observability**: a `14018` credits-exhausted response now carries `X-Magpie-Credits-Exhausted: 1` on both the pass-through and explained paths.
+- **Modularity**: extracted bounded body reading (`wb-http.mjs`), tool/schema fitting (`wb-schema.mjs`), speech/audio (`wb-speech.mjs`) and error explanations (`wb-errors.mjs`) from the 8237-line `index.mjs` into `lib/` with explicit dependency injection; `_internal` and all provider behavior stay unchanged.
+- **Tests**: added observability, malformed-error-body fuzz, probe-schema, status-peek and script/workflow checks (120 tests total).
+
 ## 0.1.13
 
 - Replaced the hand-drawn purple/yellow "W" placeholder in `magpie.icon` with the official WorkBuddy logo SVG from `www.workbuddy.ai` / `www.workbuddy.cn` (identical on both sites), embedded as a self-contained `data:image/svg+xml;base64` URI. Added a `check.mjs` assertion so the data URI cannot regress to the old broken `;base64,` prefix.

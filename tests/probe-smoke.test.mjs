@@ -35,6 +35,16 @@ test("--no-mint --json reports the probe schema without minting a token", () => 
   assert.ok(report.sdk.pumpPath.endsWith("turing-pump.node"))
   assert.ok(Array.isArray(report.candidates))
   assert.ok("WORKBUDDY_DEVICE_TOKEN_PUMP" in report.env)
+  assert.equal(typeof report.switch.retryInMs, "number")
+  assert.ok(Array.isArray(report.switch.badRoutes))
+  assert.equal(typeof report.switch.mintCount, "number")
+  assert.equal(typeof report.switch.failureCounts, "object")
+})
+
+test("--no-mint text output shows the diagnostic counters", () => {
+  const got = run(["--no-mint"])
+  assert.ok([0, 1].includes(got.status))
+  assert.match(got.output, /成功铸造 \d+ 次/)
 })
 
 test("an unknown option exits 2 with a message", () => {

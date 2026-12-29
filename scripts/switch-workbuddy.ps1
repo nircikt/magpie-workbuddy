@@ -1,9 +1,15 @@
 param(
-  [string]$Sha = "v0.1.12",
+  [string]$Sha = "",
   [switch]$Rollback
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $Sha) {
+  $pkgPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'package.json'
+  $version = (Get-Content -LiteralPath $pkgPath -Raw | ConvertFrom-Json).version
+  if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Cannot read a semver version from $pkgPath" }
+  $Sha = "v$version"
+}
 $newSpec = "github:nircikt/magpie-workbuddy#$Sha"
 $oldSpec = "@magpie-community/opencode-workbuddy-auth"
 

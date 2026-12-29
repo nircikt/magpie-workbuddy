@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
 import { resolve } from "node:path"
 import { execFileSync } from "node:child_process"
 
@@ -39,10 +39,16 @@ check("remote tag equals pinned commit", () => {
 check("README pins expected tag", () => readme.includes(`github:nircikt/magpie-workbuddy#${tag}`))
 check("README documents verification", () => readme.includes("magpie provider test workbuddy") && readme.includes("magpie models"))
 check("behavior tests present", () => ["behavior.test.mjs", "redteam-injection.test.mjs"].every((name) => readFileSync(resolve(root, "tests", name), "utf8").length > 0))
+check("behavior tests pass", () => {
+  const tests = readdirSync(resolve(root, "tests")).filter((name) => name.endsWith(".test.mjs")).sort().map((name) => resolve(root, "tests", name))
+  const out = execFileSync(process.execPath, ["--test", "--test-reporter=tap", ...tests], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).replace(/\r/g, "")
+  return /^#\s+tests\s+\d+/m.test(out) && /^#\s+fail\s+0$/m.test(out)
+})
+check("CHANGELOG mentions expected version", () => readFileSync(resolve(root, "CHANGELOG.md"), "utf8").includes(`## ${tag.replace(/^v/, "")}`))
 check("check.mjs runs clean", () => execFileSync(process.execPath, [resolve(root, "scripts", "check.mjs"), root], { encoding: "utf8", stdio: "pipe" }).includes("All checks passed"))
 
 if (fail.length) {
   console.error(`\n${fail.length} release gate(s) failed`)
   process.exit(1)
 }
-console.log("\nRelease gate passed (behavior tests and version pin are reproducible)")
+console.log("\nRelease gate passed (behavior tests, changelog and version pin are reproducible)")
