@@ -18,7 +18,7 @@ header rather than on a synthetic `WB_*` string.
 | `error.type` | OpenAI-compatible category: `authentication_error`, `permission_error`, `invalid_request_error`, `insufficient_quota`, or `api_error`. |
 | `error.code` | WorkBuddy's numeric code when present (e.g. `11140`, `14018`, `11166`), HTTP status for transport errors, or a stable string for local gates (`free_only_unknown`, `model_not_found`). |
 | `error.request_id` | WorkBuddy's `requestId` when present; diagnostic only, never an account identity. |
-| `Retry-After` | Upstream value preserved; when upstream's 6004 body names a numeric `resetAt` and sends no header, the plugin sets it to `ceil(resetAt - now)` (never below 1), and also sets `X-WorkBuddy-Reset-At`. |
+| `Retry-After` | Upstream value preserved; when upstream's 6004 body names a numeric `resetAt` and sends no header, the plugin sets it to `ceil(resetAt - now)` (never below 1), and also sets `X-WorkBuddy-Reset-At`. A `14018` "Credits exhausted" names no instant of its own, so the account's cycle end (its credits card's `resetsAt`, when a usage read gave one that is still ahead and within 7 days) is used the same way and said in the message before the hint. |
 | `X-Magpie-Sign-In` | `kept` for model/transient errors and refused sign-ins whose refresh token is still valid; `expired` only on a definite terminal auth refusal. |
 
 Error bodies must not expose secrets or raw upstream bodies. When a sensitive

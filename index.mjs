@@ -20,8 +20,105 @@ import { NAME_OK, safeName, NUL_ESCAPE, fitSchema, TYPES, SUB_ONE, SUB_LIST, SUB
 import { createSpeech } from "./lib/wb-speech.mjs"
 import { createErrors } from "./lib/wb-errors.mjs"
 
+// ---- credits renewals ------------------------------------------------------
+//
+// A 14018 "Credits exhausted" is the one WorkBuddy refusal that names no
+// instant: its body is the sentence alone, with no resetAt and no
+// Retry-After (measured 2026-12-31 on www.workbuddy.ai, four Free-plan
+// accounts, deepseek-v4.1-flash and hy4.1-flash alike). The account's own
+// credits card already says when they come back — the package's cycle end
+// that usageOf/cycleOf read for the card ("8 小时后重置" in the panel) — yet
+// that instant never reached the refusal. Given no reset, magpie rests the
+// account for its generic half hour and asks again, so four empty accounts
+// answer 14018 every 30 minutes all day, and the error never says when the
+// balance returns.
+//
+// So the cycle end a usage read gives is kept per account and handed to
+// explained() for the refusal to carry (Retry-After, X-WorkBuddy-Reset-At,
+// error.reset_at), and named in the message before the hint magpie matches
+// on. It is forgotten as soon as a read shows credits again — a top-up is
+// not held back by a remembered cycle end — and it is never more than
+// CREDITS_RENEWAL_MOST away: an instant that far out is not this cycle's,
+// and a stale one would rest an account for a week.
+const CREDITS_RENEWAL_MOST = 7 * 86400 * 1000
+const creditsRenewals = new Map()
+
+// creditsWho keys the memory as the account is stored: its domain, its own
+// id and the team it is signed in to (one person is a personal account and a
+// team's at once, sameAccount), and never the access token, which a renewal
+// replaces, so a record kept before a renewal is still the account's after it.
+const creditsWho = (a) =>
+  a && typeof a === "object" ? [a.domain ?? "", a.uid || a.accountId || "", a.enterpriseId ?? ""].join("|") : ""
+
+// creditsWindowOf is the window that says the account's balance: the one
+// that stops it ("Total credits", totalOf), else its plan's ("Credits"), as
+// usageOf builds them. undefined when the read reported neither (no package
+// with a total at all: nothing to rest on).
+function creditsWindowOf(windows) {
+  const list = Array.isArray(windows) ? windows : []
+  return list.find((w) => w?.name === "Total credits") ?? list.find((w) => /^credits$/i.test(String(w?.name ?? "")))
+}
+
+// creditsLeft is what that window says is left, in credits. NaN when it says
+// nothing (no window, or no numbers in it).
+function creditsLeft(windows) {
+  const w = creditsWindowOf(windows)
+  if (!w) return NaN
+  const limit = Number(w.limit)
+  const amount = Number(w.amount)
+  if (!Number.isFinite(limit) || !Number.isFinite(amount)) return NaN
+  return limit - amount
+}
+
+// creditsResetOf is when those credits come back, ms, from the same window
+// (cycleOf's resetsAt). NaN when it names none.
+function creditsResetOf(windows) {
+  const at = Date.parse(String(creditsWindowOf(windows)?.resetsAt ?? ""))
+  return Number.isFinite(at) ? at : NaN
+}
+
+// noteCreditsRenewal keeps (or forgets) an account's cycle end as a usage
+// read found it: kept while the credits are spent and the end is ahead and
+// near, dropped as soon as any is left, or the end is unknown or far off.
+function noteCreditsRenewal(a, windows) {
+  const who = creditsWho(a)
+  if (!who) return
+  const left = creditsLeft(windows)
+  const at = creditsResetOf(windows)
+  const now = Date.now()
+  if (Number.isFinite(left) && left <= 0 && Number.isFinite(at) && at > now && at - now <= CREDITS_RENEWAL_MOST) {
+    creditsRenewals.set(who, at)
+    if (creditsRenewals.size > 64) creditsRenewals.delete(creditsRenewals.keys().next().value)
+  } else if (Number.isFinite(left)) creditsRenewals.delete(who)
+  // A reading that says nothing (no credits window, or one whose numbers
+  // could not be read: "? / 100") keeps what an earlier read kept: a card
+  // that failed to parse is not the account being topped up, and dropping
+  // the instant there would put the half-hour churn back on a blip.
+}
+
+// clearCreditsRenewal forgets the account's cycle end: an answer is the
+// one fact that beats any reading — the account has credits again.
+function clearCreditsRenewal(a) {
+  const who = creditsWho(a)
+  if (who) creditsRenewals.delete(who)
+}
+
+// creditsRenewalAt is the cycle end kept for the account, ms, or NaN when
+// nothing (or something already past) is known.
+function creditsRenewalAt(a) {
+  const who = creditsWho(a)
+  if (!who) return NaN
+  const at = creditsRenewals.get(who)
+  if (!Number.isFinite(at)) return NaN
+  if (at <= Date.now()) {
+    creditsRenewals.delete(who)
+    return NaN
+  }
+  return at
+}
+
 const { SPEAKER, LISTENER, SPOKEN_RATE, OPENAI_PCM_RATE, SPOKEN_PART, SPEECH_FORMATS, HEARD_FORMATS, speechModels, speechConfig, speechRoute, speechHeaders, utf8Bytes, spokenParts, speechFailure, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, refusedSpeech, hearAsk, partType, heardAnswer } = createSpeech({ modelOf, enterpriseHeaders, readBody })
-const { REFUSED_HINT, REFUSED_DOC, REFUSED, BAD_SIGNATURE, RESTRICTED_HINT, RESTRICTED_CODE, RESTRICTED_TEXT, EXHAUSTED_HINT, EXHAUSTED_TEXT, OFFLINE_CODE, OFFLINE_TEXT, offlineSaid, offlineAnswer, kept, messagesHint, SAID_MAX, saidOf, requestIdOf, explained } = createErrors({ readError, resetAtOf })
+const { REFUSED_HINT, REFUSED_DOC, REFUSED, BAD_SIGNATURE, RESTRICTED_HINT, RESTRICTED_CODE, RESTRICTED_TEXT, EXHAUSTED_HINT, EXHAUSTED_TEXT, OFFLINE_CODE, OFFLINE_TEXT, offlineSaid, offlineAnswer, kept, messagesHint, SAID_MAX, saidOf, requestIdOf, CREDITS_WAIT_MOST, wbTime, explained } = createErrors({ readError, resetAtOf, creditsRenewalAt })
 
 // SIGN_IN is how a browser sign-in waits for WorkBuddy to confirm it:
 // asking every poll ms for at most total ms, each ask given ask ms to be
@@ -6497,8 +6594,19 @@ function makePlugin(site) {
   // A "credits exhausted" refusal means the vendor's package state changed
   // since the last credits read; drop the cached usage so the next routing
   // decision re-reads live state instead of spending calls on stale credit.
+  // The key holds the credential too, and the refusal comes back for the
+  // account as IT was renewed, so the account's other entries (a read taken
+  // before the renewal) go with it: keyed by site and uid alone.
   const invalidateUsage = (auth) => {
-    if (auth) usageCache.delete(usageKey(auth))
+    if (!auth) return
+    usageCache.delete(usageKey(auth))
+    // Only a uid says which account the other entries are: without one every
+    // uid-less account on this site shares the empty prefix, and the sweep
+    // would drop their cards too (found in review, 2026-12-31).
+    const uid = auth.uid ?? ""
+    if (!uid) return
+    const mine = [site.id, uid].join("|")
+    for (const k of [...usageCache.keys()]) if (k.split("|").slice(0, 2).join("|") === mine) usageCache.delete(k)
   }
   const usageFailed = (e) => {
     if (e instanceof Response) return { status: e.status, headers: e.headers, body: e }
@@ -6512,6 +6620,8 @@ function makePlugin(site) {
     if (status === 429 || status >= 500) {
       const headers = new Headers(value.headers)
       headers.set("X-Magpie-Sign-In", "kept")
+      // a 429 always names a wait, and the usage endpoints send none
+      if (status === 429 && !headers.get("Retry-After")) headers.set("Retry-After", "60")
       return new Response(value.body ?? JSON.stringify({ error: { message: value.message ?? "upstream refused the usage request", code: status } }), { status, statusText: value.statusText ?? statusText(status), headers })
     }
     if (!ok) return { error: value?.message ?? String(value), signIn: "kept" }
@@ -6592,6 +6702,7 @@ function makePlugin(site) {
           const known = await spareFree(io, site, a, [ent], knownList)
           const windows = [ent]
           await appendFreeWindows(windows, a, known)
+          noteCreditsRenewal(a, windows)
           return { plan: auth.plan || "Enterprise", windows, signIn: said }
         }
       }
@@ -6622,6 +6733,7 @@ function makePlugin(site) {
       }
       const known = await spareFree(io, site, a, out.windows, knownList)
       await appendFreeWindows(out.windows, a, known)
+      noteCreditsRenewal(a, out.windows)
       return { ...out, signIn: said }
     } catch (e) {
       throw e
@@ -7105,9 +7217,13 @@ function makePlugin(site) {
                   // The paid id needs credits the account hasn't got. The free
                   // model's own spent-window refusal is the honest answer: keep
                   // it instead of turning a free model into "credits exhausted".
-                  res = EXHAUSTED_TEXT.test(paidText)
-                    ? asItCame()
-                    : new Response(paidText, { status: paidRes.status, statusText: paidRes.statusText, headers: paidRes.headers })
+                  if (EXHAUSTED_TEXT.test(paidText)) {
+                    // the account is out of credits: the cached card is
+                    // stale, and routing must re-read it rather than send
+                    // the next chat's paid fallback into the same refusal
+                    invalidateUsage(a)
+                    res = asItCame()
+                  } else res = new Response(paidText, { status: paidRes.status, statusText: paidRes.statusText, headers: paidRes.headers })
                 } else {
                   res = paidRes
                 }
@@ -7192,8 +7308,11 @@ function makePlugin(site) {
               // answered: it is served again
               dropOffline(offline, site.id, model)
             }
+            // answered at all: the account has credits again, so a cycle end
+            // an earlier read kept is not what stops it
+            if (res.ok) clearCreditsRenewal(a)
             // renewed here: a mark the account had comes off
-            if (res.status >= 400) return explained(res,native && !nativeOf(site, model) && [400, 404, 500].includes(res.status) ? messagesHint(site, model) : "", () => invalidateUsage(a))
+            if (res.status >= 400) return explained(res,native && !nativeOf(site, model) && [400, 404, 500].includes(res.status) ? messagesHint(site, model) : "", () => invalidateUsage(a), a)
             // kept as the account it went as, after any renewal
             const keptFor = extraConv ? extraScope(site, a, model, extraConv) : ""
             const relayed = async () => {
@@ -7276,4 +7395,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { DEVICE_TOKEN_AUTH_PATHS, authDeviceHeaders, attachDeviceTokenFor, deviceToken, deviceTokenStatus, deviceTokenOff, meterAsked, withAuthLock, authLockPath, authWarnMode, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, spareFree, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, readBody, fetchFailed, windowModel, resetOf, resetAtOf, withModel, rateCapLines, FREQUENCY, discountOf, running, kindsOf, creditWindow, hasCall, partType, isCompletion, namesEffort, effortsOf, authGc, authSidecar, authJournal, authReadSidecar, EXTRA_TOUCHED, EXTRA_CHARS, refreshDigest, refreshed, saveRenewed }
+export const _internal = { DEVICE_TOKEN_AUTH_PATHS, authDeviceHeaders, attachDeviceTokenFor, deviceToken, deviceTokenStatus, deviceTokenOff, meterAsked, withAuthLock, authLockPath, authWarnMode, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, spareFree, creditsLeft, creditsResetOf, creditsWindowOf, noteCreditsRenewal, creditsRenewalAt, clearCreditsRenewal, CREDITS_RENEWAL_MOST, CREDITS_WAIT_MOST, wbTime, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, readBody, fetchFailed, windowModel, resetOf, resetAtOf, withModel, rateCapLines, FREQUENCY, discountOf, running, kindsOf, creditWindow, hasCall, partType, isCompletion, namesEffort, effortsOf, authGc, authSidecar, authJournal, authReadSidecar, EXTRA_TOUCHED, EXTRA_CHARS, refreshDigest, refreshed, saveRenewed }
