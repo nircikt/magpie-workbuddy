@@ -82,7 +82,7 @@ value must be referenced, use a redacted or short-hashed form.
 | 11166 offline model | 400 / `11166` | none | Switch to the replacement model. |
 | 12153 / `invalid_grant` / terminal 550 | 401 / `401` + `X-Magpie-Sign-In: expired` | none | Sign in again. |
 | Other terminal 401 | 401 / `401` + `X-Magpie-Sign-In: kept` | none | Sign in again; keep `signIn` until WorkBuddy confirms expiry. |
-| 6004/6003 free-window refusal | 429 / `6004` (or config `code`) | computed from `resetAt` | Model is rate-limited until that reset, not the whole account. With `paid_fallback` on (default) the plugin switches once to the config's `paidId` and spends credits instead; off, wait until `Retry-After` and switch models, never busy-retry. |
+| 6004/6003 free-window refusal | 429 / `6004` (or config `code`) | computed from `resetAt` | Model is rate-limited until that reset, not the whole account. Wait until `Retry-After` and switch models, never busy-retry; no automatic paid-id switch. |
 | Timeout | 504 / `504` | none | Check network/proxy; billing POSTs are not replayed. |
 | Cancellation | 499 / `499` | none | Reissue intentionally. |
 | 2 MiB reset / upstream reset / DSML residue | 502 / `502` | none | Retry via provider group or change prompt/model. |
@@ -129,4 +129,4 @@ version; no real account is contacted by the existing red-team tests. The
 scenario table above is the contract for future behavior tests, not a claim
 that those scenarios are already exercised.
 
-- 6004/6003 `usage exceeds frequency limit` is a per-account, per-model 24h token window (`in + cache_read + out` counted); it never means the whole account is blocked. With `paid_fallback` on (default), the plugin retries once as the config's `paidId` instead of passing the refusal on.
+- 6004/6003 `usage exceeds frequency limit` is a per-account, per-model 24h token window (`in + cache_read + out` counted); it never means the whole account is blocked. The refusal is passed on as-is with its reset; no automatic paid-id retry.

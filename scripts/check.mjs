@@ -21,9 +21,52 @@ ok("provider ids preserved", JSON.stringify(Object.keys(pkg.magpie.providers)) =
 ok("provider entries ids", pkg.magpie.providers.workbuddy.id === "workbuddy" && pkg.magpie.providers["workbuddy-ai"].id === "workbuddy-ai")
 ok("maxConcurrency is unlimited", pkg.magpie.maxConcurrency === 0)
 ok("upstream exports both plugins", source.includes("export const WorkBuddyAuthPlugin") && source.includes("export const WorkBuddyAIAuthPlugin"))
-ok("index.mjs delegates to lib modules", ["device-token.mjs", "wb-http.mjs", "wb-schema.mjs", "wb-speech.mjs", "wb-errors.mjs"].every((m) => source.includes(`./lib/${m}`)))
+const libFiles = readdirSync(resolve(root, "lib")).filter((f) => f.endsWith(".mjs")).sort()
+const libSrc = new Map(libFiles.map((f) => [f, readFileSync(resolve(root, "lib", f), "utf8")]))
+const relImports = (text) =>
+  [...text.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;\n]*?from\s*["']([^"']+)["']/g)].map((m) => m[1]).filter((s) => s.startsWith("."))
+const libGraph = new Map(libFiles.map((f) => [f, relImports(libSrc.get(f)).map((s) => s.split("/").pop())]))
+ok("index.mjs delegates to every runtime lib module", (() => {
+  const seen = new Set()
+  const walk = (m) => {
+    if (seen.has(m)) return
+    seen.add(m)
+    for (const d of relImports(libSrc.get(m) ?? "")) {
+      const f = d.split("/").pop()
+      if (libGraph.has(f)) walk(f)
+    }
+  }
+  for (const d of relImports(source)) {
+    const f = d.split("/").pop()
+    if (libGraph.has(f)) walk(f)
+  }
+  // perf-state.mjs is a test-only helper; every other lib module is reachable
+  // from index.mjs directly or through another lib module.
+  return libFiles.every((f) => f === "perf-state.mjs" || seen.has(f))
+})())
+ok("lib modules never import ../index.mjs", libFiles.every((f) => !relImports(libSrc.get(f)).some((d) => /index\.mjs$/.test(d))))
+ok("lib import graph is acyclic", (() => {
+  const visiting = new Set()
+  const visited = new Set()
+  const walk = (f, path) => {
+    if (visiting.has(f)) throw new Error(path.concat(f).join(" -> "))
+    if (visited.has(f)) return
+    visiting.add(f)
+    for (const d of libGraph.get(f)) if (libGraph.has(d)) walk(d, path.concat(f))
+    visiting.delete(f)
+    visited.add(f)
+  }
+  try {
+    for (const f of libFiles) walk(f, [])
+    return true
+  } catch {
+    return false
+  }
+})())
+ok("entry line-count ratchet", source.split("\n").length <= 1000)
+ok("no paid_fallback", !source.includes("paid_fallback") && ![...libSrc.values()].some((t) => /(?:key|option|name)\s*:\s*["']paid_fallback["']/.test(t)))
 ok("no MCP tool text", !/\bmcp\b/i.test([pkg.magpie.name, JSON.stringify(pkg.magpie.providers)].join(" ")))
-ok("no token literals", !/(sk-[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{20,})/.test(source))
+ok("no token literals", ![source, ...libSrc.values()].some((t) => /(sk-[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{20,})/.test(t)))
 ok("encoding clean", !source.includes("\uFFFD"))
 const allFiles = []
 const walk = (dir) => {
